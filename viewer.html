@@ -1,9 +1,33 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Aural REA</title>
+<script>
+// GitHack's branch URL is a stable entry point, not a guaranteed fresh build.
+// Resolve it once to GitHub's current main commit, then load an immutable URL.
+// Already pinned URLs never redirect, and failures leave the viewer usable.
+window.__viewerVersionRedirect=(async()=>{
+ const u=new URL(location.href);
+ const branch=/^\/JadanPoll\/Frontier\.Music_Synthesizers_Aural_REA\/(?:main|refs\/heads\/main)\/viewer\.html$/i;
+ if(u.hostname!=='raw.githack.com'||!branch.test(u.pathname))return false;
+ const abort=new AbortController(),deadline=setTimeout(()=>abort.abort(),4000);
+ try{
+  const ref=await fetch('https://api.github.com/repos/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/git/ref/heads/main?at='+Date.now(),
+   {cache:'no-store',signal:abort.signal,headers:{Accept:'application/vnd.github+json'}});
+  if(!ref.ok)throw Error('HTTP '+ref.status);
+  const head=await ref.json(),sha=head?.object?.sha;
+  if(!/^[a-f0-9]{40}$/i.test(sha))throw Error('GitHub returned no valid main-branch commit');
+  const target=new URL('https://raw.githack.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/'+sha+'/viewer.html');
+  target.search=u.search;target.hash=u.hash;
+  location.replace(target.href);return true;
+ }catch(error){
+  window.__viewerVersionError='Could not check the latest viewer commit ('+error.message+'). Showing the available branch version.';
+  return false;
+ }finally{clearTimeout(deadline)}
+})();
+</script>
 <style>
 :root{color-scheme:light;--ink:#262a30;--muted:#646b75;--line:#dce0e5;--accent:#7154ab}*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;color:var(--ink)}main{max-width:900px;margin:auto;padding:12px}h1{font-size:18px;margin:0}small{color:var(--muted)}.row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.grow{flex:1;min-width:140px}.spacer{flex:1}button,input,select,.file{font:inherit;color:inherit;background:white;border:1px solid var(--line);border-radius:6px;padding:7px;min-height:35px}button,select,.file{cursor:pointer}button[aria-pressed=true]{background:#f3effa;border-color:var(--accent);color:var(--accent)}button:disabled{opacity:.4}.file input{position:absolute;opacity:0;width:1px;height:1px}.strip{padding:10px 0;border-bottom:1px solid var(--line)}select{width:100%;margin-top:5px}#status,#evidence{font-size:12px;color:var(--muted);overflow-wrap:anywhere;margin:5px 0}.error{color:#a52a2a!important}.chips{margin-top:5px;min-height:32px}.chips button{font-size:12px;min-height:32px;padding:4px 7px}.route{color:var(--accent);border-color:#d9cfea}.lo{border-left:3px solid #39799e}.hi{border-left:3px solid #a05891}#title{font-weight:600;overflow-wrap:anywhere}audio{width:100%;height:46px;margin:7px 0}canvas{width:100%;height:76px;display:block;border:1px solid var(--line);border-radius:5px;cursor:crosshair;touch-action:pan-y}.ticks{display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}.legend{font-size:11px;color:var(--muted);display:flex;gap:10px;flex-wrap:wrap;margin:4px 0}.legend span:before{content:"";display:inline-block;width:8px;height:8px;margin-right:3px;background:var(--c)}a{color:var(--accent)}details{font-size:12px;color:var(--muted);margin-top:10px}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:130px;overflow:auto} [hidden]{display:none!important}
 </style><body><main>
-<div class="row"><h1>Aural REA</h1><small>0.2.0</small><span class="spacer"></span><a href="REA/README.md">Purpose</a></div>
+<div class="row"><h1>Aural REA</h1><small>0.2.1</small><span class="spacer"></span><a href="REA/README.md">Purpose</a></div>
 <div class="strip"><div class="row"><input id="repo" class="grow" aria-label="GitHub repository" placeholder="owner/repo or GitHub URL"><button id="scan">Open repo</button><label class="file">Local audio<input id="file" type="file" accept="audio/*,.mp3,.wav,.flac,.m4a,.ogg,.opus"></label></div><select id="track" disabled aria-label="Recording"><option>Choose a recording</option></select><div id="status" role="status">Open a repository or local audio.</div></div>
 <div id="work" hidden><div class="strip"><div class="row"><span id="title"></span><span class="spacer"></span><small id="meta"></small><a id="origin" hidden>Source ↗</a><a id="rea" hidden href="REA/Ice_Sewer_v3.md">REA ↗</a></div><div id="global" class="row chips" aria-label="Piece-wide landmarks"></div><audio id="audio" controls preload="metadata"></audio><div class="row"><button id="loop" aria-pressed="false">Loop 8 s</button><button id="filter" aria-pressed="false">Original</button><span class="spacer"></span><small id="clock"></small></div></div>
 <div class="strip"><canvas id="map" tabindex="0" aria-label="Energy and change timeline. Arrow keys seek."></canvas><div id="ticks" class="ticks"></div><div class="legend"><span style="--c:#39799e">Low</span><span style="--c:#a07842">Mid</span><span style="--c:#a05891">High</span><span style="--c:#7154ab">Change</span></div></div>
@@ -48,5 +72,6 @@ $('file').onchange=e=>{const f=e.target.files[0];if(f){$('track').value='';load(
 audio.addEventListener('timeupdate',()=>{if(loop!==null&&audio.currentTime>=Math.min(loop+8,audio.duration))audio.currentTime=loop;update();});audio.addEventListener('seeked',update);audio.addEventListener('play',()=>{if(media&&ctx?.state==='suspended')ctx.resume().catch(e=>status(e.message,true));});audio.addEventListener('ended',()=>{if(loop!==null){audio.currentTime=loop;audio.play().catch(e=>status(e.message,true));}});audio.addEventListener('error',()=>status('Audio playback error · '+(audio.error?.message||audio.error?.code||'unsupported format'),true));
 canvas.onclick=e=>{if(model){const r=canvas.getBoundingClientRect();jump(Math.floor((e.clientX-r.left)/r.width*model.duration/model.step),!audio.paused);}};canvas.onkeydown=e=>{if(model&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();jump(current+(e.key==='ArrowLeft'?-1:1),!audio.paused);}};window.addEventListener('resize',draw);
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(JSON.stringify({version:V,source:$('title').textContent,analysis:model?{...model,structure:undefined}:null,log:logs},null,2));status('Copied analysis and log.');}catch(e){status('Copy failed: '+e.message,true);}};
-try{$('repo').value=localStorage.getItem('aural-repo')||DEFAULT+'@main';}catch{$('repo').value=DEFAULT+'@main';}scan();
+try{$('repo').value=localStorage.getItem('aural-repo')||DEFAULT+'@main';}catch{$('repo').value=DEFAULT+'@main';}
+(async()=>{if(await window.__viewerVersionRedirect)return;const warning=window.__viewerVersionError;if(warning){const note=document.createElement('div');note.className='status error';note.setAttribute('role','status');note.textContent=warning;$('status').after(note);}await scan();})();
 </script></body></html>
