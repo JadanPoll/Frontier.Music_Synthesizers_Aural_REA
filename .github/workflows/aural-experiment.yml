@@ -23,12 +23,6 @@ jobs:
           python -m pip install -q 'numpy<2' scipy scikit-learn pyfluidsynth tflite-runtime
           curl -fLsS https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite -o yamnet.tflite
           curl -fLsS https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv -o classes.csv
-          python -m pip install -q --pre 'essentia-tensorflow'
-          curl -fLsS --retry 2 https://essentia.upf.edu/models/feature-extractors/discogs-effnet/discogs-effnet-bs64-1.pb -o effnet.pb
-          curl -fLsS --retry 2 https://essentia.upf.edu/models/classification-heads/mtg_jamendo_instrument/mtg_jamendo_instrument-discogs-effnet-1.pb -o jamendo.pb
-          curl -fLsS --retry 2 https://essentia.upf.edu/models/classification-heads/mtg_jamendo_instrument/mtg_jamendo_instrument-discogs-effnet-1.json -o jamendo.json
-          curl -fLsS --retry 2 https://essentia.upf.edu/models/classification-heads/nsynth_instrument/nsynth_instrument-discogs-effnet-1.pb -o nsynth.pb
-          curl -fLsS --retry 2 https://essentia.upf.edu/models/classification-heads/nsynth_instrument/nsynth_instrument-discogs-effnet-1.json -o nsynth.json
       - name: Compare real model with constituent recovery
         run: |
           cat > probe.py <<'PY'
@@ -72,15 +66,15 @@ jobs:
               y=np.concatenate(out)[:N]; return y*level/(np.sqrt(np.mean(y*y))+1e-9)
           def sisdr(x,y):
               x=x-x.mean();y=y-y.mean();a=np.dot(x,y)/(np.dot(y,y)+1e-12);return 10*np.log10((np.dot(a*y,a*y)+1e-12)/(np.dot(x-a*y,x-a*y)+1e-12))
-          def extract(y,k,fft=1024):
+          def extract(y,k,fft=2048):
               f,t,z=sig.stft(y,sr,nperseg=fft,noverlap=fft*3//4)
-              v=np.abs(z); m=NMF(n_components=k,init='nndsvda',max_iter=100,random_state=3,solver='mu',beta_loss='kullback-leibler')
+              v=np.abs(z); m=NMF(n_components=k,init='nndsvda',max_iter=75,random_state=3,solver='mu',beta_loss='kullback-leibler')
               w=m.fit_transform(v);h=m.components_;parts=w[:,:,None]*h[None,:,:];den=np.maximum(parts.sum(1),1e-10)
               clips=[]
               for j in range(k):
                   _,x=sig.istft(z*(parts[:,j,:]/den),sr,nperseg=fft,noverlap=fft*3//4)
                   clips.append(np.pad(x,(0,max(0,N-len(x))))[:N])
-              return np.asarray(clips)
+              return np.asarray(clips),w,h,f
           cases=[
             ('bell-bass-keys',[(14,[ (t,n,.7) for t,n in zip([.5,2,4.5,6,8.5,10,12.5,14],[76,79,74,81,76,79,74,81])],.05,[173,195,200]),(38,[(t,n,1.6) for t,n in zip(range(0,16,2),[35,35,33,31,35,35,33,31])],.10,[137,153]),(4,[(t,n,.55) for t,n in zip(np.arange(4,15,.75),[59,62,66,62,57,60,64,60,55,59,62,59,57,60,64])],.07,[148,149])]),
             ('overlap-piano-strings-mallet',[(0,[(t,n,.7) for t in np.arange(0,15,.8) for n in [60,64,67]],.09,[148]),(40,[(t,n,2.8) for t,n in zip([0,3,6,9,12],[67,69,65,64,67])],.07,[184,186]),(12,[(t,n,.3) for t,n in zip(np.arange(2,15,.65),[72,74,76,79]*5)],.06,[174,175])]),
@@ -105,34 +99,48 @@ jobs:
           def metrics(scores,truth): 
               order=rank(scores);top3=set(order[:3]);top5=set(order[:5]);shown={x for x,v in scores.items() if v>=.20}
               return {'top3':order[:3],'top3_hits':len(top3&truth),'top5_hits':len(top5&truth),'threshold_hits':len(shown&truth),'threshold_false':len(shown-truth),'scores':{k:round(scores[k],3) for k in order[:6]}}
-          from essentia.standard import TensorflowPredictEffnetDiscogs,TensorflowPredict2D
-          emb=TensorflowPredictEffnetDiscogs(graphFilename='effnet.pb',output='PartitionedCall:1')
-          jam=TensorflowPredict2D(graphFilename='jamendo.pb',output='model/Sigmoid')
-          ns=TensorflowPredict2D(graphFilename='nsynth.pb',output='model/Softmax')
-          jc=json.load(open('jamendo.json'))['classes'];nc=json.load(open('nsynth.json'))['classes']
-          jmap={'keys':['piano','keyboard','electricpiano','rhodes','organ','pipeorgan'],'synth':['synthesizer','pad','sampler'],'bass':['bass','acousticbassguitar','doublebass'],'guitar':['guitar','electricguitar','acousticguitar','classicalguitar','harp'],'bell_mallet':['bell'],'bowed_strings':['strings','violin','cello','viola','orchestra'],'drums':['beat','drums','drummachine','bongo','percussion'],'metal_percussion':[],'brass':['brass','horn','trumpet','trombone'],'winds':['flute','clarinet','saxophone','oboe','harmonica','accordion']}
-          nmap={'keys':['keyboard','organ'],'synth':['synth_lead'],'bass':['bass'],'guitar':['guitar'],'bell_mallet':['mallet'],'bowed_strings':['string'],'drums':[],'metal_percussion':[],'brass':['brass'],'winds':['reed','flute']}
-          def es_classify(y):
-              y=np.asarray(y,dtype=np.float32);rms=np.sqrt(np.mean(y*y));y=y*min(12,.2/(rms+1e-9))
-              e=emb(y);j=jam(e);n=ns(e)
-              a=np.mean(j,axis=0);b=np.mean(n,axis=0)
-              return ({f:max([float(a[jc.index(x)]) for x in js if x in jc]+[0]) for f,js in jmap.items()},{f:max([float(b[nc.index(x)]) for x in js if x in nc]+[0]) for f,js in nmap.items()})
+          from scipy.cluster.hierarchy import linkage,fcluster
+          from scipy.spatial.distance import pdist,squareform
+          def fingerprints(w,h,f):
+              out=[];freqs=[]
+              for j in range(w.shape[1]):
+                  p=w[:,j]**2;p/=max(p.sum(),1e-20)
+                  peaks=sig.find_peaks(p)[0];peaks=peaks[p[peaks]>p.max()*.015];hz=f[peaks]
+                  if len(peaks)==0:peaks=np.array([np.argmax(p)]);hz=f[peaks]
+                  candidates=np.unique(np.concatenate([hz[k]/np.arange(1,5) for k in np.argsort(p[peaks])[-5:]]));candidates=candidates[(candidates>=38)&(candidates<=1800)];best=None;bestscore=-1
+                  for root in candidates:
+                      ratio=hz/root;order=np.maximum(1,np.round(ratio));err=abs(hz-order*root);match=(err<=np.maximum(f[1]*1.1,hz*.012))&(order<=24);score=np.sum(p[peaks][match]/np.sqrt(order[match]))
+                      if score>bestscore:bestscore=score;best=root
+                  if best is None:best=max(38,hz[np.argmax(p[peaks])]);bestscore=0
+                  freqs.append(best);a=[]
+                  for n in range(1,13):a.append(np.sum(p[np.abs(f-n*best)<=max(f[1]*1.1,n*best*.015)]))
+                  a=np.sqrt(np.array(a));a/=max(np.linalg.norm(a),1e-12)
+                  act=h[j]*np.linalg.norm(w[:,j]);act/=max(act.max(),1e-12);ons=np.maximum(0,np.diff(act));off=np.maximum(0,-np.diff(act))
+                  out.append(np.r_[a,.5*np.mean(act>.15),.5*np.mean(abs(np.diff(act))),.5*np.quantile(ons,.9),.5*np.quantile(off,.9),.5*(1-bestscore/max(p[peaks].sum(),1e-10))])
+              return np.array(out),np.array(freqs)
+          def activity_f1(y,z):
+              n=(len(y)//3200)*3200;a=np.sqrt(np.mean(y[:n].reshape(-1,3200)**2,axis=1));b=np.sqrt(np.mean(z[:n].reshape(-1,3200)**2,axis=1));a=a>a.max()*.12;b=b>b.max()*.12
+              return 2*np.sum(a&b)/max(1,a.sum()+b.sum())
+          def compare(stems,mix,parts,truth,mixf):
+              energies=np.array([np.mean(x*x) for x in parts]);active=np.where(energies>=max(1e-12,energies.max()*.006))[0]
+              preds={j:active_classify(parts[j]) for j in active}
+              scores={f:max([mixf[f]]+[fam_scores(p[1])[f] for p in preds.values()]) for f in families}
+              matches=[];rows=[]
+              for y in stems:
+                  j=max(active,key=lambda j:sisdr(parts[j],y))
+                  matches.append({'SDRi':round(sisdr(parts[j],y)-sisdr(mix,y),2),'activity_f1':round(activity_f1(y,parts[j]),2),'predicted':rank(fam_scores(preds[j][1]))[:3]})
+              for j,p in preds.items():
+                  d=fam_scores(p[1]);rows.append({'component':int(j),'labels':[(f,round(d[f],3)) for f in rank(d)[:3]]})
+              return {'count':len(parts),'rank':metrics(scores,truth),'matches':matches,'rows':rows}
           for caseidx,(name,params) in enumerate(cases):
-              stems=np.array([synth(*p[:3]) for p in params]);mix=stems.sum(0);scale=min(1,.95/(np.max(np.abs(mix))+1e-9));stems*=scale;mix*=scale
-              truth=expected[caseidx]
-              controls=[es_classify(x) for x in stems];j,n=es_classify(mix)
-              print('SPECIALIST',name,'controls',json.dumps([{'jamendo':rank(a)[:3],'nsynth':rank(b)[:3]} for a,b in controls]),'jam_mix',json.dumps(metrics(j,truth)),'ns_mix',json.dumps(metrics(n,truth)),flush=True)
-              parts=extract(mix,16);energies=np.array([np.mean(x*x) for x in parts]);active=np.where(energies>=max(1e-12,energies.max()*.006))[0]
-              pred={i:es_classify(parts[i]) for i in active}
-              jam_union={f:max([j[f]]+[a[f] for a,b in pred.values()]) for f in families}
-              ns_union={f:max([0]+[b[f] for a,b in pred.values()]) for f in families}
-              # Agreement between independent music heads, with original mix as anchor.
-              hybrid={f:max(j[f],max([0]+[np.sqrt(a[f]*b[f]) for a,b in pred.values()])) for f in families}
-              # Preserve distinct components; an oracle only measures possible recovery.
-              oracle=[]
-              for x in stems:
-                  i=max(active,key=lambda z:sisdr(parts[z],x));a,b=pred[i]
-                  oracle.append({'jamendo':rank(a)[:3],'nsynth':rank(b)[:3],'SDRi':round(sisdr(parts[i],x)-sisdr(mix,x),2)})
-              print('SPECIALIST',name,'jam_union',json.dumps(metrics(jam_union,truth)),'ns_union',json.dumps(metrics(ns_union,truth)),'hybrid',json.dumps(metrics(hybrid,truth)),'oracle',json.dumps(oracle),flush=True)
+              stems=np.array([synth(*p[:3]) for p in params]);mix=stems.sum(0);scale=min(1,.95/(np.max(np.abs(mix))+1e-9));stems*=scale;mix*=scale;truth=expected[caseidx];_,ma=active_classify(mix);mixf=fam_scores(ma)
+              parts,w,h,f=extract(mix,16);features,fr=fingerprints(w,h,f)
+              d=squareform(pdist(features,metric='cosine'));d=np.maximum(d,np.maximum(0,abs(np.log2(fr[:,None]/fr[None,:]))-1.5)*.2);np.fill_diagonal(d,0)
+              tree=linkage(squareform(d,checks=False),method='complete')
+              print('FINAL',name,'mix',json.dumps(metrics(mixf,truth)),flush=True)
+              print('FINAL',name,'raw',json.dumps(compare(stems,mix,parts,truth,mixf)),flush=True)
+              for threshold in [.10,.20]:
+                  g=fcluster(tree,threshold,criterion='distance');grouped=np.array([parts[g==j].sum(0) for j in np.unique(g)])
+                  print('FINAL',name,threshold,json.dumps(compare(stems,mix,grouped,truth,mixf)),flush=True)
           PY
           python -u probe.py
