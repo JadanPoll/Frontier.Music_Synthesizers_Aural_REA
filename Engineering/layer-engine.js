@@ -1,0 +1,212 @@
+/* Aural REA: deterministic constituent discovery, in a dedicated Worker.
+ * No ML, network, DOM or ground-truth stems here. NMF is a soft spectral
+ * partition, not a guarantee of physically independent sources.
+ */
+'use strict';
+const SR=16000,N=2048,F=N/2+1,K=16,EPS=1e-9,TRAIN=384,ITERS=32,PROJECT=8;
+let state=null;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const win=Float32Array.from({length:N},(_,i)=>.5-.5*Math.cos(2*Math.PI*i/N));
+const rev=new Uint16Array(N),cs=new Float64Array(N/2),sn=new Float64Array(N/2);
+for(let i=0,j=0;i<N;i++){rev[i]=j;let b=N>>1;while(b&&(j&b)){j^=b;b>>=1;}j^=b;}
+for(let i=0;i<N/2;i++){cs[i]=Math.cos(2*Math.PI*i/N);sn[i]=-Math.sin(2*Math.PI*i/N);}
+const re=new Float64Array(N),im=new Float64Array(N);
+function fft(inverse=false){
+ for(let i=0;i<N;i++){let j=rev[i];if(j>i){let x=re[i];re[i]=re[j];re[j]=x;x=im[i];im[i]=im[j];im[j]=x;}}
+ for(let l=2;l<=N;l*=2){let half=l>>1,d=N/l;for(let a=0;a<N;a+=l)for(let j=0;j<half;j++){
+  let b=a+j,c=b+half,z=j*d,u=cs[z],v=inverse?-sn[z]:sn[z],x=re[c]*u-im[c]*v,y=re[c]*v+im[c]*u;
+  re[c]=re[b]-x;im[c]=im[b]-y;re[b]+=x;im[b]+=y;
+ }}
+ if(inverse)for(let i=0;i<N;i++){re[i]/=N;im[i]/=N;}
+}
+function spectrum(x,center){
+ for(let i=0;i<N;i++){re[i]=(x[center-N/2+i]||0)*win[i];im[i]=0;}fft();
+}
+function progress(phase,pct){postMessage({kind:'progress',phase,pct:Math.round(pct)});}
+function normalize(W,H,T){
+ for(let k=0;k<K;k++){let s=EPS;for(let f=0;f<F;f++)s+=W[f*K+k];
+  for(let f=0;f<F;f++)W[f*K+k]/=s;
+  if(H)for(let t=0;t<T;t++)H[k*T+t]*=s;
+ }
+}
+// Deterministic diverse spectral seeds; energy weighting avoids choosing silence.
+// The fit uses KL multiplicative updates, as in the Python prototype; frame
+// subsampling and the smaller iteration budget are browser adaptations.
+function seeds(V,T){
+ const W=new Float32Array(F*K),norms=new Float64Array(T),energy=new Float64Array(T),best=new Float64Array(T);
+ let first=0;
+ for(let t=0;t<T;t++){let e=0,n=0;for(let f=0;f<F;f++){let v=V[f*T+t];e+=v;n+=v*v;}norms[t]=Math.sqrt(n)+EPS;energy[t]=e;if(e>energy[first])first=t;}
+ best.fill(1);const used=new Set();let pick=first;
+ for(let k=0;k<K;k++){
+  used.add(pick);for(let f=0;f<F;f++)W[f*K+k]=V[f*T+pick]+Math.max(1e-8,energy[pick]/F*.003);
+  let next=0,high=-1;
+  for(let t=0;t<T;t++){
+   let dot=0;for(let f=0;f<F;f++)dot+=V[f*T+t]*V[f*T+pick];
+   best[t]=Math.min(best[t],Math.max(0,1-dot/(norms[t]*norms[pick])));
+   let score=used.has(t)?-1:best[t]*Math.sqrt(energy[t]);
+   if(score>high){high=score;next=t;}
+  }
+  pick=next;
+ }
+ normalize(W,null,T);return W;
+}
+function initialH(V,W,T){
+ const H=new Float32Array(K*T),norm=new Float64Array(K);
+ for(let f=0;f<F;f++)for(let k=0;k<K;k++)norm[k]+=W[f*K+k]**2;
+ for(let f=0;f<F;f++)for(let k=0;k<K;k++){let w=W[f*K+k];if(w<EPS)continue;for(let t=0;t<T;t++)H[k*T+t]+=w*V[f*T+t];}
+ for(let k=0;k<K;k++)for(let t=0;t<T;t++)H[k*T+t]=Math.max(EPS,H[k*T+t]/(norm[k]+EPS));
+ return H;
+}
+function ratio(V,W,H,T,R){
+ R.fill(0);
+ for(let f=0;f<F;f++){let a=f*T,b=f*K;for(let k=0;k<K;k++){let w=W[b+k],h=k*T;for(let t=0;t<T;t++)R[a+t]+=w*H[h+t];}
+  for(let t=0;t<T;t++)R[a+t]=V[a+t]/Math.max(EPS,R[a+t]);
+ }
+}
+function updateH(W,H,T,R,Q){
+ Q.fill(0);
+ for(let f=0;f<F;f++){let a=f*T,b=f*K;for(let k=0;k<K;k++){let w=W[b+k],h=k*T;for(let t=0;t<T;t++)Q[h+t]+=w*R[a+t];}}
+ for(let i=0;i<H.length;i++)H[i]=Math.max(EPS,H[i]*Q[i]); // columns of W sum to 1
+}
+function updateW(W,H,T,R){
+ const den=new Float64Array(K);for(let k=0;k<K;k++)for(let t=0;t<T;t++)den[k]+=H[k*T+t];
+ for(let f=0;f<F;f++){let a=f*T,b=f*K;for(let k=0;k<K;k++){let s=0,h=k*T;for(let t=0;t<T;t++)s+=H[h+t]*R[a+t];W[b+k]=Math.max(EPS,W[b+k]*s/(den[k]+EPS));}}
+ normalize(W,H,T);
+}
+function fit(V,T){
+ const W=seeds(V,T),H=initialH(V,W,T),R=new Float32Array(V.length),Q=new Float32Array(H.length);
+ for(let i=0;i<ITERS;i++){
+  ratio(V,W,H,T,R);updateH(W,H,T,R,Q);ratio(V,W,H,T,R);updateW(W,H,T,R);
+  if(i%2===0||i===ITERS-1)progress('Learning sound patterns',20+45*(i+1)/ITERS);
+ }
+ return W;
+}
+function project(V,W,T){
+ const all=new Float32Array(K*T),B=96;
+ for(let start=0;start<T;start+=B){
+  let n=Math.min(B,T-start),part=new Float32Array(F*n);
+  for(let f=0;f<F;f++)part.set(V.subarray(f*T+start,f*T+start+n),f*n);
+  let H=initialH(part,W,n),R=new Float32Array(part.length),Q=new Float32Array(H.length);
+  for(let i=0;i<PROJECT;i++){ratio(part,W,H,n,R);updateH(W,H,n,R,Q);}
+  for(let k=0;k<K;k++)all.set(H.subarray(k*n,(k+1)*n),k*T+start);
+  progress('Locating patterns in time',65+25*(start+n)/T);
+ }
+ return all;
+}
+function quantile(a,q){if(!a.length)return 0;a.sort((x,y)=>x-y);return a[Math.floor((a.length-1)*q)];}
+function cosine(a,b){let x=0,y=0,z=0;for(let i=0;i<a.length;i++){x+=a[i]*b[i];y+=a[i]**2;z+=b[i]**2;}return x/Math.sqrt(y*z+1e-20);}
+function fingerprint(W,H,T,k,hop){
+ const hz=SR/N,p=new Float64Array(F),a=new Float64Array(T);
+ let ps=0,mx=0,cent=0,wn=0;
+ for(let f=0;f<F;f++){let v=W[f*K+k]**2;p[f]=v;ps+=v;wn+=v;}
+ for(let f=0;f<F;f++){p[f]/=Math.max(ps,EPS);mx=Math.max(mx,p[f]);cent+=f*hz*p[f];}
+ const peaks=[];for(let f=1;f<F-1;f++)if(p[f]>=p[f-1]&&p[f]>p[f+1]&&p[f]>.015*mx)peaks.push(f);
+ if(!peaks.length){let b=1;for(let f=2;f<F;f++)if(p[f]>p[b])b=f;peaks.push(b);}
+ const strongest=peaks.slice().sort((a,b)=>p[b]-p[a]).slice(0,5),roots=[];
+ for(let f of strongest)for(let n=1;n<=4;n++){let q=f*hz/n;if(q>=38&&q<=1800)roots.push(q);}
+ let root=Math.max(38,strongest[0]*hz),best=0,peakSum=0;
+ for(let f of peaks)peakSum+=p[f];
+ for(let r of roots){let score=0;for(let f of peaks){let v=f*hz,o=Math.max(1,Math.round(v/r));if(o<=24&&Math.abs(v-o*r)<=Math.max(hz*1.1,v*.012))score+=p[f]/Math.sqrt(o);}if(score>best){best=score;root=r;}}
+ let harmonic=[];for(let n=1;n<=12;n++){let q=0,b=n*root,tol=Math.max(hz*1.1,b*.015);for(let f=Math.max(0,Math.ceil((b-tol)/hz));f<=Math.min(F-1,Math.floor((b+tol)/hz));f++)q+=p[f];harmonic.push(Math.sqrt(q));}
+ const norm=Math.sqrt(harmonic.reduce((s,x)=>s+x*x,0))+EPS;harmonic=harmonic.map(x=>x/norm);
+ let am=0;for(let t=0;t<T;t++){a[t]=H[k*T+t]*Math.sqrt(wn);am=Math.max(am,a[t]);}
+ let duty=0,variation=0,on=[],off=[];for(let t=0;t<T;t++){let v=a[t]/Math.max(am,EPS);if(v>.15)duty++;if(t){let d=v-a[t-1]/Math.max(am,EPS);variation+=Math.abs(d);on.push(Math.max(0,d));off.push(Math.max(0,-d));}}
+ const periodic=clamp(best/Math.max(peakSum,EPS),0,1);
+ return {root,cent,periodic,a,feature:[...harmonic,.5*duty/T,.5*variation/Math.max(1,T-1),.5*quantile(on,.9),.5*quantile(off,.9),.5*(1-periodic)]};
+}
+function completeLink(fp){
+ let groups=fp.map((_,i)=>[i]),D=fp.map((a,i)=>fp.map((b,j)=>i===j?0:Math.max(0,1-cosine(a.feature,b.feature),Math.max(0,Math.abs(Math.log2(a.root/b.root))-1.5)*.2)));
+ while(groups.length>1){let best=.1000001,bi=-1,bj=-1;for(let i=0;i<groups.length;i++)for(let j=i+1;j<groups.length;j++){
+  let d=0;for(let a of groups[i])for(let b of groups[j])d=Math.max(d,D[a][b]);
+  if(d<best){best=d;bi=i;bj=j;}
+ }if(bi<0)break;groups[bi].push(...groups[bj]);groups.splice(bj,1);}
+ return groups;
+}
+function buildGroups(W,H,T,hop,len){
+ const fp=Array.from({length:K},(_,k)=>fingerprint(W,H,T,k,hop)),groups=completeLink(fp),step=Math.max(.25,Math.ceil((len/SR)/1200*4)/4),n=Math.ceil(len/SR/step),items=[];
+ for(let members of groups){
+  let a=new Float64Array(T),energy=0,root=0,cent=0,weight=0;
+  for(let k of members){let sum=0;for(let t=0;t<T;t++){a[t]+=fp[k].a[t];sum+=fp[k].a[t];}root+=fp[k].root*sum;cent+=fp[k].cent*sum;weight+=sum;}
+  let max=0;for(let v of a){max=Math.max(max,v);energy+=v*v;}
+  const activity=new Float32Array(n),counts=new Uint16Array(n);
+  for(let t=0;t<T;t++){let i=Math.min(n-1,Math.floor(t*hop/SR/step));activity[i]+=a[t]/Math.max(max,EPS);counts[i]++;}
+  for(let i=0;i<n;i++)if(counts[i])activity[i]/=counts[i];
+  let peak=0;for(let i=1;i<n;i++)if(activity[i]>activity[peak])peak=i;
+  const intervals=[];let start=-1;for(let i=0;i<=n;i++){let on=i<n&&activity[i]>=.12;if(on&&start<0)start=i;if(!on&&start>=0){intervals.push([start*step,Math.min(i*step,len/SR)]);start=-1;}}
+  items.push({members,activity,intervals,energy,root:root/Math.max(weight,EPS),centroid:cent/Math.max(weight,EPS),peak:peak*step,step});
+ }
+ items.sort((a,b)=>b.energy-a.energy);
+ // Keep weak candidates too: a quiet bell can be the interesting part.
+ for(let i=0;i<items.length;i++){
+  const q=items[i];q.id=i;q.relativeEnergy=q.energy/Math.max(items[0].energy,EPS);
+  let overlap=0;for(let j=0;j<items.length;j++)if(i!==j){let other=items[j],spectral=0;
+   for(let a of q.members)for(let b of other.members){let dot=0,aa=0,bb=0;for(let f=0;f<F;f++){let x=W[f*K+a],y=W[f*K+b];dot+=x*y;aa+=x*x;bb+=y*y;}spectral=Math.max(spectral,dot/Math.sqrt(aa*bb+1e-20));}
+   overlap=Math.max(overlap,spectral*Math.max(0,cosine(q.activity,other.activity)));
+  }q.overlap=overlap;
+ }
+ return items;
+}
+function discover(x){
+ const hop=Math.max(512,Math.ceil(x.length/2600)),T=Math.max(1,Math.ceil(x.length/hop)),V=new Float32Array(F*T),flux=new Float32Array(T),prev=new Float32Array(F);
+ let max=0;
+ for(let t=0;t<T;t++){spectrum(x,t*hop);let fl=0;
+  for(let f=0;f<F;f++){let v=Math.hypot(re[f],im[f])/N;if(f===0)v=0;V[f*T+t]=v;max=Math.max(max,v);fl+=Math.max(0,v-prev[f]);prev[f]=v;}flux[t]=fl;
+  if(t%100===0)progress('Reading spectrogram',20*t/T);
+ }
+ if(max<1e-7)throw Error('No substantial audio signal found.');
+ const scale=1/max;for(let i=0;i<V.length;i++)V[i]*=scale;
+ const count=Math.min(TRAIN,T),selected=new Set();
+ for(let i=0;i<Math.ceil(count*.8);i++)selected.add(Math.min(T-1,Math.floor(i*T/Math.ceil(count*.8))));
+ for(let t of Array.from({length:T},(_,i)=>i).sort((a,b)=>flux[b]-flux[a])){if(selected.size>=count)break;selected.add(t);}
+ const times=[...selected].sort((a,b)=>a-b),L=times.length,small=new Float32Array(F*L);
+ for(let f=0;f<F;f++)for(let t=0;t<L;t++)small[f*L+t]=V[f*T+times[t]];
+ const W=fit(small,L),H=project(V,W,T),groups=buildGroups(W,H,T,hop,x.length);
+ // A magnitude-model mismatch is evidence of imperfect modeling, not proof
+ // of extra instruments. Measure on sampled frames without claiming purity.
+ let err=0,total=0;for(let t=0;t<T;t+=Math.max(1,Math.floor(T/200)))for(let f=0;f<F;f++){
+  let q=0;for(let k=0;k<K;k++)q+=W[f*K+k]*H[k*T+t];let v=V[f*T+t];err+=Math.abs(v-q);total+=v;
+ }
+ state={x,W,H,T,hop,groups};progress('Grouping timbres',100);
+ postMessage({kind:'ready',groups,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
+}
+function render(id,from,duration,other=false){
+ if(!state)throw Error('Layer analysis is not ready.');
+ const {x,W,H,T,hop,groups}=state,g=groups.find(q=>q.id===id);if(!g)throw Error('Unknown layer.');
+ const start=clamp(Math.floor(from*SR),0,Math.max(0,x.length-1)),len=Math.max(1,Math.min(Math.ceil(duration*SR),x.length-start)),out=new Float32Array(len),weight=new Float32Array(len),sel=new Set(g.members),a=new Float64Array(K),rhop=512;
+ // Use the original mixture phase and ratio masks; overlap-add Hann windows.
+ // Activations between analyzed frames are linearly interpolated.
+ for(let center=Math.floor((start-N/2)/rhop)*rhop;center<start+len+N/2;center+=rhop){
+  spectrum(x,center);
+  let pos=clamp(center/hop,0,T-1),l=Math.floor(pos),r=Math.min(T-1,l+1),d=pos-l;
+  for(let k=0;k<K;k++)a[k]=H[k*T+l]*(1-d)+H[k*T+r]*d;
+  for(let f=0;f<F;f++){
+   let num=0,den=0;for(let k=0;k<K;k++){let v=W[f*K+k]*a[k];den+=v;if(sel.has(k))num+=v;}
+   let mask=den>EPS?clamp(num/den,0,1):0;if(other)mask=1-mask;
+   re[f]*=mask;im[f]*=mask;if(f>0&&f<N/2){re[N-f]*=mask;im[N-f]*=mask;}
+  }
+  fft(true);
+  for(let i=0;i<N;i++){let j=center-N/2+i-start;if(j>=0&&j<len){out[j]+=re[i]*win[i];weight[j]+=win[i]**2;}}
+ }
+ for(let i=0;i<len;i++)out[i]/=Math.max(weight[i],EPS);
+ return out;
+}
+function excerptStarts(g){
+ let order=Array.from({length:g.activity.length},(_,i)=>i).sort((a,b)=>g.activity[b]-g.activity[a]),out=[];
+ for(let i of order){let t=clamp(i*g.step-.25,0,Math.max(0,state.x.length/SR-.975));if(out.every(q=>Math.abs(q-t)>=1.5)){out.push(t);if(out.length>=3)break;}}
+ return out;
+}
+onmessage=e=>{
+ const m=e.data;
+ try{
+  if(m.kind==='analyze'){state=null;discover(m.samples);}
+  else if(m.kind==='preview'){const samples=render(m.id,m.start,m.duration,m.other);postMessage({kind:'preview',request:m.request,id:m.id,start:m.start,other:m.other,samples},[samples.buffer]);}
+  else if(m.kind==='labels'){
+   if(!state)throw Error('Layer analysis is not ready.');
+   const clips=[],transfer=[];
+   for(let g of state.groups){
+    for(let t of excerptStarts(g)){const raw=render(g.id,t,.975),samples=new Float32Array(15600);samples.set(raw.subarray(0,15600));clips.push({id:g.id,t,samples});transfer.push(samples.buffer);}
+   }
+   postMessage({kind:'labels',request:m.request,clips},transfer);
+  }
+ }catch(error){postMessage({kind:'error',operation:m.kind,request:m.request,message:String(error.message||error)});}
+};
