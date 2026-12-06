@@ -23,6 +23,12 @@ jobs:
           python -m pip install -q 'numpy<2' scipy scikit-learn pyfluidsynth tflite-runtime
           curl -fLsS https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite -o yamnet.tflite
           curl -fLsS https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv -o classes.csv
+          python -m pip install -q --pre 'essentia-tensorflow'
+          curl -fLsS --retry 2 https://essentia.upf.edu/models/feature-extractors/discogs-effnet/discogs-effnet-bs64-1.pb -o effnet.pb
+          curl -fLsS --retry 2 https://essentia.upf.edu/models/classification-heads/mtg_jamendo_instrument/mtg_jamendo_instrument-discogs-effnet-1.pb -o jamendo.pb
+          curl -fLsS --retry 2 https://essentia.upf.edu/models/classification-heads/mtg_jamendo_instrument/mtg_jamendo_instrument-discogs-effnet-1.json -o jamendo.json
+          curl -fLsS --retry 2 https://essentia.upf.edu/models/classification-heads/nsynth_instrument/nsynth_instrument-discogs-effnet-1.pb -o nsynth.pb
+          curl -fLsS --retry 2 https://essentia.upf.edu/models/classification-heads/nsynth_instrument/nsynth_instrument-discogs-effnet-1.json -o nsynth.json
       - name: Compare real model with constituent recovery
         run: |
           cat > probe.py <<'PY'
@@ -99,27 +105,34 @@ jobs:
           def metrics(scores,truth): 
               order=rank(scores);top3=set(order[:3]);top5=set(order[:5]);shown={x for x,v in scores.items() if v>=.20}
               return {'top3':order[:3],'top3_hits':len(top3&truth),'top5_hits':len(top5&truth),'threshold_hits':len(shown&truth),'threshold_false':len(shown-truth),'scores':{k:round(scores[k],3) for k in order[:6]}}
+          from essentia.standard import TensorflowPredictEffnetDiscogs,TensorflowPredict2D
+          emb=TensorflowPredictEffnetDiscogs(graphFilename='effnet.pb',output='PartitionedCall:1')
+          jam=TensorflowPredict2D(graphFilename='jamendo.pb',output='model/Sigmoid')
+          ns=TensorflowPredict2D(graphFilename='nsynth.pb',output='model/Softmax')
+          jc=json.load(open('jamendo.json'))['classes'];nc=json.load(open('nsynth.json'))['classes']
+          jmap={'keys':['piano','keyboard','electricpiano','rhodes','organ','pipeorgan'],'synth':['synthesizer','pad','sampler'],'bass':['bass','acousticbassguitar','doublebass'],'guitar':['guitar','electricguitar','acousticguitar','classicalguitar','harp'],'bell_mallet':['bell'],'bowed_strings':['strings','violin','cello','viola','orchestra'],'drums':['beat','drums','drummachine','bongo','percussion'],'metal_percussion':[],'brass':['brass','horn','trumpet','trombone'],'winds':['flute','clarinet','saxophone','oboe','harmonica','accordion']}
+          nmap={'keys':['keyboard','organ'],'synth':['synth_lead'],'bass':['bass'],'guitar':['guitar'],'bell_mallet':['mallet'],'bowed_strings':['string'],'drums':[],'metal_percussion':[],'brass':['brass'],'winds':['reed','flute']}
+          def es_classify(y):
+              y=np.asarray(y,dtype=np.float32);rms=np.sqrt(np.mean(y*y));y=y*min(12,.2/(rms+1e-9))
+              e=emb(y);j=jam(e);n=ns(e)
+              a=np.mean(j,axis=0);b=np.mean(n,axis=0)
+              return ({f:max([float(a[jc.index(x)]) for x in js if x in jc]+[0]) for f,js in jmap.items()},{f:max([float(b[nc.index(x)]) for x in js if x in nc]+[0]) for f,js in nmap.items()})
           for caseidx,(name,params) in enumerate(cases):
               stems=np.array([synth(*p[:3]) for p in params]);mix=stems.sum(0);scale=min(1,.95/(np.max(np.abs(mix))+1e-9));stems*=scale;mix*=scale
-              truth=expected[caseidx];mp,ma=active_classify(mix);mixf=fam_scores(ma)
-              print('PRACTICAL',name,'mix',json.dumps(metrics(mixf,truth)),flush=True)
-              for k in [8,16]:
-                  parts=extract(mix,k);energies=np.array([np.mean(x*x) for x in parts]);active=np.where(energies>=max(1e-12,energies.max()*.006))[0]
-                  preds={j:active_classify(parts[j]) for j in active}
-                  # Rank recurring substantial evidence; preserve original mix as an independent view.
-                  raw={f:max([mixf[f]]+[fam_scores(p[0])[f] for p in preds.values()]) for f in families}
-                  robust={f:max([mixf[f]]+[fam_scores(p[1])[f] for p in preds.values()]) for f in families}
-                  # Treat general plucked-string classification as weaker evidence of bass unless low spectral energy dominates.
-                  groups={}
-                  for j,p in preds.items():
-                      scores=fam_scores(p[1]);f=rank(scores)[0]
-                      if scores[f]>=.18:groups.setdefault(f,[]).append(j)
-                  grouped=dict(robust)
-                  for f,js in groups.items():
-                      if len(js)<2:continue
-                      pp,aa=active_classify(parts[js].sum(0));grouped[f]=max(grouped[f],fam_scores(aa)[f])
-                  # Assess label performance on the union without ground-truth component selection.
-                  print('PRACTICAL',name,k,'peak_union',json.dumps(metrics(raw,truth)),'robust_union',json.dumps(metrics(robust,truth)),'grouped_union',json.dumps(metrics(grouped,truth)),'retained_components',len(active),flush=True)
-          # End experiment here; no repository benchmark or viewer changes.
+              truth=expected[caseidx]
+              controls=[es_classify(x) for x in stems];j,n=es_classify(mix)
+              print('SPECIALIST',name,'controls',json.dumps([{'jamendo':rank(a)[:3],'nsynth':rank(b)[:3]} for a,b in controls]),'jam_mix',json.dumps(metrics(j,truth)),'ns_mix',json.dumps(metrics(n,truth)),flush=True)
+              parts=extract(mix,16);energies=np.array([np.mean(x*x) for x in parts]);active=np.where(energies>=max(1e-12,energies.max()*.006))[0]
+              pred={i:es_classify(parts[i]) for i in active}
+              jam_union={f:max([j[f]]+[a[f] for a,b in pred.values()]) for f in families}
+              ns_union={f:max([0]+[b[f] for a,b in pred.values()]) for f in families}
+              # Agreement between independent music heads, with original mix as anchor.
+              hybrid={f:max(j[f],max([0]+[np.sqrt(a[f]*b[f]) for a,b in pred.values()])) for f in families}
+              # Preserve distinct components; an oracle only measures possible recovery.
+              oracle=[]
+              for x in stems:
+                  i=max(active,key=lambda z:sisdr(parts[z],x));a,b=pred[i]
+                  oracle.append({'jamendo':rank(a)[:3],'nsynth':rank(b)[:3],'SDRi':round(sisdr(parts[i],x)-sisdr(mix,x),2)})
+              print('SPECIALIST',name,'jam_union',json.dumps(metrics(jam_union,truth)),'ns_union',json.dumps(metrics(ns_union,truth)),'hybrid',json.dumps(metrics(hybrid,truth)),'oracle',json.dumps(oracle),flush=True)
           PY
           python -u probe.py
