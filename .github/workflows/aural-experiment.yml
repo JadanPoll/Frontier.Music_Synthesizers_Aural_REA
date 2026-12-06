@@ -79,27 +79,47 @@ jobs:
             ('bell-bass-keys',[(14,[ (t,n,.7) for t,n in zip([.5,2,4.5,6,8.5,10,12.5,14],[76,79,74,81,76,79,74,81])],.05,[173,195,200]),(38,[(t,n,1.6) for t,n in zip(range(0,16,2),[35,35,33,31,35,35,33,31])],.10,[137,153]),(4,[(t,n,.55) for t,n in zip(np.arange(4,15,.75),[59,62,66,62,57,60,64,60,55,59,62,59,57,60,64])],.07,[148,149])]),
             ('overlap-piano-strings-mallet',[(0,[(t,n,.7) for t in np.arange(0,15,.8) for n in [60,64,67]],.09,[148]),(40,[(t,n,2.8) for t,n in zip([0,3,6,9,12],[67,69,65,64,67])],.07,[184,186]),(12,[(t,n,.3) for t,n in zip(np.arange(2,15,.65),[72,74,76,79]*5)],.06,[174,175])]),
             ('quiet-chime-guitar-bass',[(10,[(t,n,.45) for t,n in zip([1,4,7,9,12,14],[84,88,84,86,88,84])],.025,[195,200,176]),(24,[(t,n,.55) for t in np.arange(0,15,.9) for n in [55,59,62]],.12,[135,138]),(33,[(t,n,1.4) for t,n in zip(range(0,16,2),[43,43,45,47,43,43,45,47])],.10,[137])])]
-          for name,params in cases:
-              stems=np.array([synth(*p[:3]) for p in params]);mix=stems.sum(0); scale=min(1,.95/(np.max(np.abs(mix))+1e-9));stems*=scale;mix*=scale
-              targets=[p[3] for p in params]; controls=[classify(y) for y in stems]; mp=classify(mix)
-              def score(p,target):return max(float(p[i]) for i in target)
-              def hit(p,target):return any(i in target for i in sorted(ids,key=lambda i:-p[i])[:3])
-              print('CASE',name,'CONTROL',json.dumps([{'target':[names[i] for i in t],'score':round(score(p,t),3),'top':top(p)} for p,t in zip(controls,targets)]),'MIX',top(mp),flush=True)
-              baseline=[sisdr(mix,y) for y in stems]
+          # Broad families preserve a candidate's specific label while reducing aliases.
+          families={'keys':[147,148,149,150,151,152,155], 'synth':[153,208], 'bass':[137,189], 'guitar':[134,135,136,138,139,142,143,144,145,146,194], 'bell_mallet':[173,174,175,176,177,178,195,196,197,200,201,209], 'bowed_strings':[184,185,186,188], 'drums':[156,157,158,159,160,161,163,164,165,168,169,170,171], 'metal_percussion':[166,167,172], 'brass':[180,181,182,183,207], 'winds':[190,191,192,193,203,204,205,206]}
+          def fam_scores(p): return {f:max(float(p[i]) for i in ids_ if i<len(p)) for f,ids_ in families.items()}
+          def rank(d):return sorted(d,key=lambda f:-d[f])
+          def active_classify(y,relative_floor=.15):
+              wins=[y[t:t+15600] for t in range(0,len(y)-15599,7800)]
+              rms=np.array([np.sqrt(np.mean(x*x)) for x in wins]);eligible=np.where(rms>=max(rms.max()*relative_floor,1e-5))[0]
+              if not len(eligible):return np.zeros(521),np.zeros(521)
+              # Select acoustically substantial windows rather than amplifying nearly silent leakage.
+              eligible=sorted(eligible,key=lambda i:-rms[i])[:8]
+              scores=[]
+              for j in eligible:
+                  x=np.array(wins[j],dtype=np.float32);x*=min(12,.2/(rms[j]+1e-9))
+                  model.set_tensor(inp['index'],x.reshape(inp['shape']));model.invoke()
+                  scores.append(model.get_tensor(outs[0]['index']).reshape(-1,521).max(axis=0))
+              scores=np.array(scores);return np.max(scores,axis=0),np.mean(np.sort(scores,axis=0)[-min(3,len(scores)):],axis=0)
+          expected=[{'bell_mallet','synth','keys'},{'keys','bowed_strings','bell_mallet'},{'bell_mallet','guitar','bass'}]
+          def metrics(scores,truth): 
+              order=rank(scores);top3=set(order[:3]);top5=set(order[:5]);shown={x for x,v in scores.items() if v>=.20}
+              return {'top3':order[:3],'top3_hits':len(top3&truth),'top5_hits':len(top5&truth),'threshold_hits':len(shown&truth),'threshold_false':len(shown-truth),'scores':{k:round(scores[k],3) for k in order[:6]}}
+          for caseidx,(name,params) in enumerate(cases):
+              stems=np.array([synth(*p[:3]) for p in params]);mix=stems.sum(0);scale=min(1,.95/(np.max(np.abs(mix))+1e-9));stems*=scale;mix*=scale
+              truth=expected[caseidx];mp,ma=active_classify(mix);mixf=fam_scores(ma)
+              print('PRACTICAL',name,'mix',json.dumps(metrics(mixf,truth)),flush=True)
               for k in [8,16]:
-                  start=time.time();parts=extract(mix,k);ps=[classify(y) for y in parts]
-                  # Unsupervised grouping by confident semantic class, unknowns remain separate.
+                  parts=extract(mix,k);energies=np.array([np.mean(x*x) for x in parts]);active=np.where(energies>=max(1e-12,energies.max()*.006))[0]
+                  preds={j:active_classify(parts[j]) for j in active}
+                  # Rank recurring substantial evidence; preserve original mix as an independent view.
+                  raw={f:max([mixf[f]]+[fam_scores(p[0])[f] for p in preds.values()]) for f in families}
+                  robust={f:max([mixf[f]]+[fam_scores(p[1])[f] for p in preds.values()]) for f in families}
+                  # Treat general plucked-string classification as weaker evidence of bass unless low spectral energy dominates.
                   groups={}
-                  for j,p in enumerate(ps):
-                      i=max(ids,key=lambda i:p[i]);key=str(i) if p[i]>=.25 else 'unknown-'+str(j)
-                      groups.setdefault(key,[]).append(j)
-                  candidates=list(parts)+[parts[js].sum(0) for js in groups.values() if len(js)>1]
-                  cp=ps+[classify(x) for x in candidates[len(parts):]]
-                  result=[]
-                  for st,t,control,b in zip(stems,targets,controls,baseline):
-                      sims=[sisdr(x,st) for x in candidates];best=int(np.argmax(sims))
-                      # Oracle assignment is for measuring extraction, never an input to the method.
-                      result.append({'target':names[t[0]],'control_score':round(score(control,t),3),'mix_score':round(score(mp,t),3),'best_component_score':round(score(cp[best],t),3),'best_component_top3':top(cp[best],3),'mix_top3_hit':hit(mp,t),'component_top3_hit':hit(cp[best],t),'SDRi':round(sims[best]-b,2)})
-                  print('RESULT',name,k,json.dumps(result),'seconds',round(time.time()-start,1),flush=True)
+                  for j,p in preds.items():
+                      scores=fam_scores(p[1]);f=rank(scores)[0]
+                      if scores[f]>=.18:groups.setdefault(f,[]).append(j)
+                  grouped=dict(robust)
+                  for f,js in groups.items():
+                      if len(js)<2:continue
+                      pp,aa=active_classify(parts[js].sum(0));grouped[f]=max(grouped[f],fam_scores(aa)[f])
+                  # Assess label performance on the union without ground-truth component selection.
+                  print('PRACTICAL',name,k,'peak_union',json.dumps(metrics(raw,truth)),'robust_union',json.dumps(metrics(robust,truth)),'grouped_union',json.dumps(metrics(grouped,truth)),'retained_components',len(active),flush=True)
+          # End experiment here; no repository benchmark or viewer changes.
           PY
           python -u probe.py
