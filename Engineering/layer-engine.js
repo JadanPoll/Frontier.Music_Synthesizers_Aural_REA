@@ -122,6 +122,86 @@ function completeLink(fp){
  }if(bi<0)break;groups[bi].push(...groups[bj]);groups.splice(bj,1);}
  return groups;
 }
+// Relationship evidence is independent of the acoustic grouping and naming.
+function corr(a,b,lag=0){
+ let n=0,x=0,y=0,xx=0,yy=0,xy=0;
+ for(let i=Math.max(0,-lag);i<Math.min(a.length,b.length-lag);i++){let u=a[i],v=b[i+lag];n++;x+=u;y+=v;xx+=u*u;yy+=v*v;xy+=u*v;}
+ let p=xx-x*x/Math.max(1,n),q=yy-y*y/Math.max(1,n);
+ return n>3&&p>1e-9&&q>1e-9?clamp((xy-x*y/n)/Math.sqrt(p*q),-1,1):0;
+}
+function unit(a){let m=0;for(let x of a)m=Math.max(m,x);return Float64Array.from(a,x=>x/Math.max(m,EPS));}
+function relationProfile(g,fp,T,hop){
+ const sum=new Float64Array(T),pitch=new Float64Array(T),harmonic=new Float64Array(12);pitch.fill(NaN);
+ let total=0;
+ for(const k of g.members){const p=fp[k];let w=0;for(let t=0;t<T;t++){sum[t]+=p.a[t];w+=p.a[t];}total+=w;for(let i=0;i<12;i++)harmonic[i]+=p.feature[i]*w;}
+ for(let i=0;i<12;i++)harmonic[i]/=Math.max(total,EPS);
+ const activity=unit(sum),onsets=new Float64Array(T),events=[];
+ let peak=0;for(let t=1;t<T;t++){onsets[t]=Math.max(0,activity[t]-activity[t-1]);peak=Math.max(peak,onsets[t]);}
+ const floor=Math.max(.035,.15*peak),gap=Math.max(1,Math.round(.10/(hop/SR)));
+ for(let t=1;t<T;t++)if(onsets[t]>=floor&&onsets[t]>=(onsets[t-1]||0)&&onsets[t]>=(onsets[t+1]||0)){
+  let last=events[events.length-1];if(last!==undefined&&t-last<=gap){if(onsets[t]>onsets[last])events[events.length-1]=t;}else events.push(t);
+ }
+ for(let t=0;t<T;t++)if(activity[t]>=.12){
+  let strongest=null,weight=0;for(let k of g.members){const p=fp[k];if(p.periodic>.45&&p.a[t]>weight){strongest=p;weight=p.a[t];}}
+  if(strongest&&weight>=.60*sum[t])pitch[t]=69+12*Math.log2(strongest.root/440);
+ }
+ const n=Math.max(1,Math.round(2/(hop/SR))),phrase=[];
+ for(let t=0;t<T;t+=n){let v=0,j=t;for(;j<Math.min(T,t+n);j++)v+=activity[j];phrase.push(v/Math.max(1,j-t));}
+ return {activity,events,pitch,harmonic,phrase};
+}
+function eventMatch(a,b,lag,tol,T){
+ let count=0,j=0;for(let x of a){let target=x+lag;if(target<0||target>=T)continue;while(j<b.length&&b[j]<target-tol)j++;if(j<b.length&&b[j]<=target+tol){count++;j++;}}
+ const dice=2*count/Math.max(1,a.length+b.length),chance=Math.min(.95,(2*tol+1)*(a.length+b.length)/(2*Math.max(1,T)));
+ return {count,dice,lift:(dice-chance)/Math.max(.05,1-chance)};
+}
+function pairFeatures(a,b,dt){
+ const T=a.activity.length,tol=dt<=.13?Math.max(0,Math.floor(.075/dt)):0;
+ const synchronous=eventMatch(a.events,b.events,0,tol,T),envelope=corr(a.activity,b.activity),phrase=corr(a.phrase,b.phrase);
+ let joint=0,ma=0,mb=0,same=0,pitchCount=0,octaves=new Map(),pitchChanges=0,parallelChanges=0;
+ for(let t=0;t<T;t++){
+  let x=a.activity[t]>=.12,y=b.activity[t]>=.12;if(x)ma++;if(y)mb++;if(x&&y)joint++;
+  if(Number.isFinite(a.pitch[t])&&Number.isFinite(b.pitch[t])){
+   let delta=b.pitch[t]-a.pitch[t],o=Math.round(delta/12);pitchCount++;
+   if(Math.abs(delta-o*12)<.75){if(o===0)same++;else octaves.set(o,(octaves.get(o)||0)+1);}
+   if(t&&Number.isFinite(a.pitch[t-1])&&Number.isFinite(b.pitch[t-1])){let da=a.pitch[t]-a.pitch[t-1],db=b.pitch[t]-b.pitch[t-1];if(Math.abs(da)>.7||Math.abs(db)>.7){pitchChanges++;if(Math.abs(da)>.7&&Math.abs(db)>.7&&Math.abs(da-db)<1.2)parallelChanges++;}}
+  }
+ }
+ let oct=0;for(let n of octaves.values())oct=Math.max(oct,n);
+ let delay={lag:0,count:0,lift:0,dice:0,correlation:0};
+ for(let l=1;l<= (dt<=.10?Math.min(24,Math.floor(.8/dt)):0);l++)for(let sign of [-1,1]){
+  let k=l*sign;if(Math.abs(k*dt)<.10)continue;let m=eventMatch(a.events,b.events,k,tol,T),c=corr(a.activity,b.activity,k);
+  if(m.count>=4&&m.lift>delay.lift&&c>.55)delay={...m,lag:k,correlation:c};
+ }
+ return {dt,onsetCountA:a.events.length,onsetCountB:b.events.length,onsets:synchronous.count,onsetLift:synchronous.lift,onsetDice:synchronous.dice,envelope,phrase,coactivity:joint/Math.max(1,ma+mb-joint),timbre:cosine(a.harmonic,b.harmonic),pitchCount,pitchOverlap:pitchCount/Math.max(1,joint),octave:oct/Math.max(1,pitchCount),unison:same/Math.max(1,pitchCount),pitchChanges,parallelChanges,contour:parallelChanges/Math.max(1,pitchChanges),delaySeconds:delay.lag*dt,delayCount:delay.count,delayLift:delay.lift,delayCorrelation:delay.correlation};
+}
+// Explicit evidence gates; these are not calibrated probabilities.
+// Relatedness is not identity. Shared beat alone never attaches a layer.
+function decideRelation(m){
+ const reasons=[],gates={};
+ const on=gates.onsets=m.onsets>=4&&m.onsetLift>=.48&&m.onsetDice>=.62;
+ const pitch=gates.pitch=m.pitchCount>=8&&m.pitchOverlap>=.4&&m.pitchChanges>=3&&m.parallelChanges>=3&&m.contour>=.7;
+ const oct=gates.octave=pitch&&m.octave>=.75,unison=gates.unison=pitch&&m.unison>=.75;
+ const timbre=gates.timbre=m.timbre>=.92;
+ const phase=gates.phrase=m.phrase>=.70&&m.coactivity>=.25;
+ const delay=gates.delay=m.delayCount>=4&&m.delayLift>=.58&&m.delayLift>m.onsetLift+.18&&m.delayCorrelation>=.65;
+ if(oct)reasons.push('Octave-like pitch movement');else if(unison)reasons.push('Shared pitch movement');else if(pitch)reasons.push('Parallel pitch changes');
+ if(timbre)reasons.push('Similar harmonic timbre');
+ if(on)reasons.push('Synchronized attacks');
+ if(phase)reasons.push('Shared phrase activity');
+ if(delay)reasons.push('Delayed activity · '+Math.round(Math.abs(m.delaySeconds)*1000)+' ms');
+ const attach=oct||unison||(timbre&&on&&m.envelope>=.50)||(timbre&&pitch);
+ const rank=attach?(timbre&&pitch?4:3):delay||pitch?2:reasons.length?1:0;
+ return {reasons,rank,attach,gates};
+}
+function layerRelations(groups,fp,T,hop){
+ const profiles=groups.map(g=>relationProfile(g,fp,T,hop)),pairs=[];
+ for(let a=0;a<groups.length;a++)for(let b=a+1;b<groups.length;b++){
+  let features=pairFeatures(profiles[a],profiles[b],hop/SR);
+  pairs.push({a:groups[a].id,b:groups[b].id,...decideRelation(features),features});
+ }
+ return pairs;
+}
+
 function buildGroups(W,H,T,hop,len){
  const fp=Array.from({length:K},(_,k)=>fingerprint(W,H,T,k,hop)),groups=completeLink(fp),step=Math.max(.25,Math.ceil((len/SR)/1200*4)/4),n=Math.ceil(len/SR/step),items=[];
  for(let members of groups){
@@ -144,7 +224,7 @@ function buildGroups(W,H,T,hop,len){
    overlap=Math.max(overlap,spectral*Math.max(0,cosine(q.activity,other.activity)));
   }q.overlap=overlap;
  }
- return items;
+ return {groups:items,relations:layerRelations(items,fp,T,hop)};
 }
 function discover(x){
  const hop=Math.max(512,Math.ceil(x.length/2600)),T=Math.max(1,Math.ceil(x.length/hop)),V=new Float32Array(F*T),flux=new Float32Array(T),prev=new Float32Array(F);
@@ -160,14 +240,14 @@ function discover(x){
  for(let t of Array.from({length:T},(_,i)=>i).sort((a,b)=>flux[b]-flux[a])){if(selected.size>=count)break;selected.add(t);}
  const times=[...selected].sort((a,b)=>a-b),L=times.length,small=new Float32Array(F*L);
  for(let f=0;f<F;f++)for(let t=0;t<L;t++)small[f*L+t]=V[f*T+times[t]];
- const W=fit(small,L),H=project(V,W,T),groups=buildGroups(W,H,T,hop,x.length);
+ const W=fit(small,L),H=project(V,W,T),{groups,relations}=buildGroups(W,H,T,hop,x.length);
  // A magnitude-model mismatch is evidence of imperfect modeling, not proof
  // of extra instruments. Measure on sampled frames without claiming purity.
  let err=0,total=0;for(let t=0;t<T;t+=Math.max(1,Math.floor(T/200)))for(let f=0;f<F;f++){
   let q=0;for(let k=0;k<K;k++)q+=W[f*K+k]*H[k*T+t];let v=V[f*T+t];err+=Math.abs(v-q);total+=v;
  }
  state={x,W,H,T,hop,groups};progress('Grouping timbres',100);
- postMessage({kind:'ready',groups,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
+ postMessage({kind:'ready',groups,relations,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
 }
 function render(id,from,duration,other=false){
  if(!state)throw Error('Layer analysis is not ready.');
