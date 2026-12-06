@@ -154,6 +154,18 @@ function eventMatch(a,b,lag,tol,T){
  const dice=2*count/Math.max(1,a.length+b.length),chance=Math.min(.95,(2*tol+1)*(a.length+b.length)/(2*Math.max(1,T)));
  return {count,dice,lift:(dice-chance)/Math.max(.05,1-chance)};
 }
+// Compare note-event contours across silence, not just adjacent active frames.
+function eventPitch(p,at,dt){
+ const span=Math.max(1,Math.round(.18/dt));for(let t=at;t<Math.min(p.pitch.length,at+span);t++)if(Number.isFinite(p.pitch[t]))return p.pitch[t];return NaN;
+}
+function matchedEventPitch(a,b,lag,tol,dt){
+ let j=0,pairs=[];
+ for(let x of a.events){const target=x+lag;while(j<b.events.length&&b.events[j]<target-tol)j++;if(j>=b.events.length)break;if(b.events[j]>target+tol)continue;
+  const u=eventPitch(a,x,dt),v=eventPitch(b,b.events[j++],dt);if(Number.isFinite(u)&&Number.isFinite(v))pairs.push([u,v]);
+ }
+ let changes=0,parallel=0;for(let i=1;i<pairs.length;i++){let da=pairs[i][0]-pairs[i-1][0],db=pairs[i][1]-pairs[i-1][1];if(Math.abs(da)>.7||Math.abs(db)>.7){changes++;if(Math.abs(da)>.7&&Math.abs(db)>.7&&Math.abs(da-db)<1.2)parallel++;}}
+ return {count:pairs.length,changes,parallel,contour:parallel/Math.max(1,changes)};
+}
 function pairFeatures(a,b,dt){
  const T=a.activity.length,tol=dt<=.13?Math.max(0,Math.floor(.075/dt)):0;
  const synchronous=eventMatch(a.events,b.events,0,tol,T),envelope=corr(a.activity,b.activity),phrase=corr(a.phrase,b.phrase);
@@ -167,28 +179,34 @@ function pairFeatures(a,b,dt){
   }
  }
  let oct=0;for(let n of octaves.values())oct=Math.max(oct,n);
+ const eventContour=matchedEventPitch(a,b,0,tol,dt);
  let delay={lag:0,count:0,lift:0,dice:0,correlation:0};
  for(let l=1;l<= (dt<=.10?Math.min(24,Math.floor(.8/dt)):0);l++)for(let sign of [-1,1]){
   let k=l*sign;if(Math.abs(k*dt)<.10)continue;let m=eventMatch(a.events,b.events,k,tol,T),c=corr(a.activity,b.activity,k);
-  if(m.count>=4&&m.lift>delay.lift&&c>.55)delay={...m,lag:k,correlation:c};
+  if(m.count>=4&&c>.55&&(m.lift>delay.lift+1e-8||(Math.abs(m.lift-delay.lift)<1e-8&&c>delay.correlation)))delay={...m,lag:k,correlation:c};
  }
- return {dt,onsetCountA:a.events.length,onsetCountB:b.events.length,onsets:synchronous.count,onsetLift:synchronous.lift,onsetDice:synchronous.dice,envelope,phrase,coactivity:joint/Math.max(1,ma+mb-joint),timbre:cosine(a.harmonic,b.harmonic),pitchCount,pitchOverlap:pitchCount/Math.max(1,joint),octave:oct/Math.max(1,pitchCount),unison:same/Math.max(1,pitchCount),pitchChanges,parallelChanges,contour:parallelChanges/Math.max(1,pitchChanges),delaySeconds:delay.lag*dt,delayCount:delay.count,delayLift:delay.lift,delayCorrelation:delay.correlation};
+ const delayedPitch=delay.lag?matchedEventPitch(a,b,delay.lag,tol,dt):{count:0,changes:0,parallel:0,contour:0};
+ return {eventContour,delayedPitch,dt,onsetCountA:a.events.length,onsetCountB:b.events.length,onsets:synchronous.count,onsetLift:synchronous.lift,onsetDice:synchronous.dice,envelope,phrase,coactivity:joint/Math.max(1,ma+mb-joint),timbre:cosine(a.harmonic,b.harmonic),pitchCount,pitchOverlap:pitchCount/Math.max(1,joint),octave:oct/Math.max(1,pitchCount),unison:same/Math.max(1,pitchCount),pitchChanges,parallelChanges,contour:parallelChanges/Math.max(1,pitchChanges),delaySeconds:delay.lag*dt,delayCount:delay.count,delayLift:delay.lift,delayCorrelation:delay.correlation};
 }
 // Explicit evidence gates; these are not calibrated probabilities.
 // Relatedness is not identity. Shared beat alone never attaches a layer.
 function decideRelation(m){
  const reasons=[],gates={};
  const on=gates.onsets=m.onsets>=4&&m.onsetLift>=.48&&m.onsetDice>=.62;
- const pitch=gates.pitch=m.pitchCount>=8&&m.pitchOverlap>=.4&&m.pitchChanges>=3&&m.parallelChanges>=3&&m.contour>=.7;
+ const e=m.eventContour||{},d=m.delayedPitch||{};
+ const continuous=m.pitchChanges>=3&&m.parallelChanges>=3&&m.contour>=.7;
+ const discrete=e.count>=4&&e.changes>=3&&e.parallel>=3&&e.contour>=.7;
+ const pitch=gates.pitch=m.pitchCount>=8&&m.pitchOverlap>=.4&&(continuous||discrete);
  const oct=gates.octave=pitch&&m.octave>=.75,unison=gates.unison=pitch&&m.unison>=.75;
  const timbre=gates.timbre=m.timbre>=.92;
  const phase=gates.phrase=m.phrase>=.70&&m.coactivity>=.25;
- const delay=gates.delay=m.delayCount>=4&&m.delayLift>=.58&&m.delayLift>m.onsetLift+.18&&m.delayCorrelation>=.65;
+ const offset=gates.offset=m.delayCount>=4&&m.delayLift>=.58&&m.delayLift>m.onsetLift+.18&&m.delayCorrelation>=.65;
+ const delay=gates.delay=offset&&timbre&&d.count>=4&&d.changes>=3&&d.parallel>=3&&d.contour>=.7;
  if(oct)reasons.push('Octave-like pitch movement');else if(unison)reasons.push('Shared pitch movement');else if(pitch)reasons.push('Parallel pitch changes');
  if(timbre)reasons.push('Similar harmonic timbre');
  if(on)reasons.push('Synchronized attacks');
  if(phase)reasons.push('Shared phrase activity');
- if(delay)reasons.push('Delayed activity · '+Math.round(Math.abs(m.delaySeconds)*1000)+' ms');
+ if(delay)reasons.push('Possible delayed copy · '+Math.round(Math.abs(m.delaySeconds)*1000)+' ms');else if(offset)reasons.push('Staggered activity');
  const attach=oct||unison||(timbre&&on&&m.envelope>=.50)||(timbre&&pitch);
  const rank=attach?(timbre&&pitch?4:3):delay||pitch?2:reasons.length?1:0;
  return {reasons,rank,attach,gates};
