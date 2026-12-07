@@ -247,6 +247,52 @@ function buildGroups(W,H,T,hop,len){
  }
  return {groups:items,relations:layerRelations(items,fp,T,hop)};
 }
+// Compact auditory landmarks; reuse mixture analysis, not a second separation pass.
+function navigationProfile(V,T,hop){
+ const dt=hop/SR,chroma=new Float32Array(T*12),flux=new Float32Array(T),bands=[new Float32Array(T),new Float32Array(T),new Float32Array(T)],hz=SR/N;
+ for(let t=0;t<T;t++){
+  let peak=0;for(let f=2;f<F-1;f++)peak=Math.max(peak,V[f*T+t]);
+  for(let f=2;f<F-1;f++){
+   const v=V[f*T+t],freq=f*hz;
+   if(t&&freq>=30){const b=freq<200?0:freq<1800?1:2;bands[b][t]+=Math.max(0,Math.log1p(100*v)-Math.log1p(100*V[f*T+t-1]));}
+   if(freq<45||freq>3500||v<peak*.075||v<V[(f-1)*T+t]||v<=V[(f+1)*T+t])continue;
+   const l=Math.log(Math.max(V[(f-1)*T+t],EPS)),c=Math.log(Math.max(v,EPS)),r=Math.log(Math.max(V[(f+1)*T+t],EPS)),den=l-2*c+r,off=den<0?clamp(.5*(l-r)/den,-.5,.5):0;
+   const n=Math.round(69+12*Math.log2((f+off)*hz/440));chroma[t*12+((n%12+12)%12)]+=Math.pow(v,1.3)/Math.sqrt(freq);
+  }
+  let p=0;for(let i=0;i<12;i++)p+=chroma[t*12+i]**2;
+  p=Math.sqrt(p);if(p>EPS)for(let i=0;i<12;i++)chroma[t*12+i]/=p;
+ }
+ // General attack cues, never automatically converted into additional drums.
+ for(const b of bands){const q=quantile(Array.from(b),.95);if(q>EPS)for(let i=0;i<T;i++)flux[i]=Math.max(flux[i],b[i]/q);}
+ const attacks=[];for(let t=1;t<T-1;t++)if(flux[t]>=1&&flux[t]>=flux[t-1]&&flux[t]>flux[t+1]&&(!attacks.length||t*dt-attacks.at(-1).t>=.08))attacks.push({t:t*dt,strength:Math.min(3,flux[t])});
+ return {chroma,dt,T,attacks};
+}
+function phraseMatches(nav,at,duration=4){
+ const {chroma,dt,T}=nav,total=T*dt,start=clamp(at,0,Math.max(0,total-duration));
+ if(total<duration*2)return {start,duration,matches:[]};
+ const count=32,query=new Float32Array(count*12),target=new Float32Array(count*12);
+ function sample(out,t,d){for(let k=0;k<count;k++){const p=clamp((t+(k+.5)*d/count)/dt,0,T-1),a=Math.floor(p),b=Math.min(T-1,a+1),x=p-a;let norm=0;
+  for(let j=0;j<12;j++){const v=chroma[a*12+j]*(1-x)+chroma[b*12+j]*x;out[k*12+j]=v;norm+=v*v;}
+  norm=Math.sqrt(norm);if(norm>EPS)for(let j=0;j<12;j++)out[k*12+j]/=norm;
+ }}
+ sample(query,start,duration);let valid=0;for(let k=0;k<count;k++){let sum=0;for(let j=0;j<12;j++)sum+=query[k*12+j];if(sum>EPS)valid++;}
+ if(valid<count*.7)return {start,duration,matches:[]};
+ const candidates=[],stride=Math.max(.20,dt);
+ for(const scale of [.70,.80,.90,1,1.12,1.25,1.40,1.55]){
+  const d=duration*scale;
+  for(let t=0;t+d<=total;t+=stride){
+   if(t<start+duration&&t+d>start)continue;
+   sample(target,t,d);let best=-1,shift=0;
+   for(let s=0;s<12;s++){let score=0;for(let k=0;k<count;k++)for(let j=0;j<12;j++)score+=query[k*12+j]*target[k*12+(j+s)%12];
+    score/=count;if(score>best){best=score;shift=s;}}
+   if(best>=.72)candidates.push({t,d,shift:shift>6?shift-12:shift,scale,score:best});
+  }
+ }
+ candidates.sort((a,b)=>b.score-a.score||Math.abs(a.scale-1)-Math.abs(b.scale-1));const matches=[];
+ for(const c of candidates){if(matches.some(m=>Math.abs(m.t-c.t)<.7*Math.min(m.d,c.d)))continue;matches.push(c);if(matches.length===5)break;}
+ return {start,duration,matches};
+}
+
 function discover(x){
  const hop=Math.max(512,Math.ceil(x.length/2600)),T=Math.max(1,Math.ceil(x.length/hop)),V=new Float32Array(F*T),flux=new Float32Array(T),prev=new Float32Array(F);
  const broad={energy:new Float64Array(T),flat:new Float64Array(T),hi:new Float64Array(T),mx:0,step:hop/SR};
@@ -270,7 +316,9 @@ function discover(x){
   let q=0;for(let k=0;k<K;k++)q+=W[f*K+k]*H[k*T+t];let v=V[f*T+t];err+=Math.abs(v-q);total+=v;
  }
  exposureWindows(W,H,T,hop,groups,x.length);
- state={x,W,H,T,hop,groups,broad};progress('Grouping timbres',100);
+ state={x,W,H,T,hop,groups,broad,nav:null};
+ // Build only when requested; retain compact magnitude evidence until then.
+ state.navigationMagnitude=V;progress('Grouping timbres',100);
  postMessage({kind:'ready',groups,relations,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
 }
 function render(id,from,duration,other=false){
@@ -551,6 +599,12 @@ onmessage=e=>{
  try{
   if(m.kind==='analyze'){state=null;discover(m.samples);}
   else if(m.kind==='preview'){const samples=render(m.id,m.start,m.duration,m.other);postMessage({kind:'preview',request:m.request,id:m.id,start:m.start,other:m.other,samples},[samples.buffer]);}
+  else if(m.kind==='navigation'||m.kind==='phrases'){
+   if(!state)throw Error('Layer analysis is not ready.');
+   if(!state.nav){state.nav=navigationProfile(state.navigationMagnitude,state.T,state.hop);state.navigationMagnitude=null;}
+   if(m.kind==='navigation')postMessage({kind:'navigation',request:m.request,attacks:state.nav.attacks,dt:state.nav.dt});
+   else postMessage({kind:'phrases',request:m.request,...phraseMatches(state.nav,m.start,4)});
+  }
   else if(m.kind==='notes'){postMessage({kind:'notes',request:m.request,...transcribe()});}
   else if(m.kind==='synthesize'){const p=synthesize(m.tracks,m.start,m.duration);postMessage({kind:'synthesize',request:m.request,start:m.start,count:p.count,samples:p.samples},[p.samples.buffer]);}
   else if(m.kind==='recReference'){if(!state)throw Error('Layer analysis is not ready.');const samples=m.id===null?state.x.slice(Math.floor(m.start*SR),Math.ceil((m.start+m.duration)*SR)):render(m.id,m.start,m.duration);postMessage({kind:'synthesize',reference:true,request:m.request,start:m.start,samples},[samples.buffer]);}
