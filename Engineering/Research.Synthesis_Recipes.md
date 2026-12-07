@@ -65,3 +65,40 @@ Calibration residual is the measured fraction of spectral power outside narrow b
 Portable patch representation: reference pitch basis, sparse partials (frequency ratio and relative amplitude), amplitude envelope, optional stable detuned voices or unpitched residual. A future renderer can turn this recipe into an instrument independently of note events and existing GM palette. Preserve source evidence and allow approximation audition.
 
 Known MIDI pitch and onset were available in this audit; actual layer transcription has uncertainty, leakage, chords and incomplete articulation. The results establish conditional patch transfer on one sampled sound library, not successful blind extraction from arbitrary mixtures. No listener study. A further test on approximate recovered note events and competing layers is needed before exposing automatic learned patches in viewer.html. No stereo research, exact hardware emulation, extra runtime dependency, or production changes in this experiment.
+
+
+## Experiment C: imperfect decomposition and inferred-note calibration
+
+[Production-engine audit, run 47727659150](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47727659150). Main pinned at dd51097842adaf5743d42bbab3b6c419cc516194. Six 9-second FluidR3_GM sampled mixtures: organ/tubular bell/bass, electric piano/flute/guitar, saw/glockenspiel/violin; each balanced and with second instrument approximately -12 dB relative to the others. Eight held notes per source, four pitches. Actual layer-engine.js runs in Node, followed by its own note extraction and mask reconstruction. Select best group per source by oracle SI-SDR for evaluation only; not a deployable source-assignment method.
+
+For each held-out pitch, exclude that pitch from calibration; for blind calibration also exclude events overlapping the known target note times. Require at least two distinct inferred calibration pitches, durations >= .20s, and no simultaneous inferred event overlap >= .12s among eligible events. Three acquisition variants: original known source/timings, reconstructed layer with known timings/pitches, reconstructed layer with inferred events. Learn median normalized held-note energy contours in 12 relative-time bins and harmonic/free partial profiles from short spectra, conditional residual gate .25. Evaluate rendered held notes against original source with the spectral and temporal energy distribution errors described above (held phase only, no note-off tail). Preset comparison uses nearest harmonic library profile with stock envelope.
+
+82/144 target notes eligible for all three acquisition variants; the omitted notes are missing coverage, not successes.
+
+| Acquisition | Preset spectral / temporal | Harmonic spectral / temporal | Conditional spectral / temporal |
+|---|---|---|---|
+| Clean oracle | .379 / .275 | .425 / .068 | .236 / .068 |
+| Extracted oracle | .415 / .413 | .444 / .285 | .311 / .285 |
+| Inferred notes | .398 / .333 | .480 / .241 | .481 / .241 |
+
+Learned spectra lose their advantage with inferred-note calibration. Learned held-note envelope retains a benefit. Source overlap and pitch/onset errors are plausible mechanisms; the oracle ablations separate acquisition conditions but do not uniquely identify individual internal causes.
+
+Independent red-team matrix: same twelve TimGM6mb sampled instruments as Experiment A; three calibration pitches, four held-out pitches; 48 observations per condition. Apply 100ms late crop, one wrong training pitch by +1 semitone, all training and test labels -12 semitones, or another sampled instrument at controlled RMS ratio. Conditional spectral errors: clean .191, late .200, one wrong .227, consistent octave .205, leakage -12dB .210, leakage -6dB .261. Envelope errors (harmonic model): .122, .179, .122, .122, .128, .154 respectively. A consistent octave labeling error can be compensated by ratio scaling when the reconstruction uses the same erroneous pitch basis. This is not accurate MIDI transcription. Strong leakage can be mistaken for intrinsic timbre. These are transfer tests under controlled corruption, not new blind-separation results.
+
+## Experiment D: bypass note boundaries using individual NMF templates
+
+[Factor-only audit, run 47728028992](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47728028992). Reuse original W templates; use dominant inferred pitch and interpolated spectral peaks, compare first twelve harmonic coefficients and cross-factor partial ratios. Hold out factors labeled with target MIDI pitch. Filter candidate templates by ratio of first to second inferred note weight (1, 1.8, 3). Unlike the waveform note audit, use the same preset envelope for each spectral comparison to isolate the contribution of the spectrum. A single calibration factor is allowed; free partials need agreement across factors.
+
+| Dominance gate | Eligible known notes | Preset spectral | Learned harmonic | Conditional |
+|---|---:|---:|---:|---:|
+| 1 | 144/144 | .518 | .513 | .519 |
+| 1.8 | 128/144 | .454 | .449 | .452 |
+| 3 | 128/144 | .444 | .445 | .445 |
+
+Broad coverage but no compelling mean improvement over matched presets. Gate changes also change coverage, so raw errors across gates do not establish causal improvement. At 1.8, balanced cases: .447 preset vs .469 harmonic; quiet-overlap: .461 vs .428. No universal gain.
+
+Real recordings (first 32 seconds each; Git blobs Ice_Sewer_v3.mp3 68b9296d6d3ff7170dbd9384e9641f816e9d538a, Christmas Day.mp3 8926c8197955a69cdf8410a7ade66c3cf0f34be7): 9 and 5 candidate groups respectively. Waveform-event test eligible 0 and 1 groups. Factor test with gate 1 has 3 and 4 groups with at least two distinct inferred pitches, 2 and 3 with at least three. Factor test measures held-out pitch-normalized harmonic-shape cosine distance to other inferred templates, not true source accuracy. Examples: Ice layer 0 (zero-based) .352 preset vs .128 learned; Christmas layer 2 .071 vs .010; Christmas layer 0 .337 vs .394. At gate 3, Christmas layer 2 .042 vs .001, but this is a selected subset and not validation against known instruments. Both factorization and grouping saw the full excerpt before the patch-fit pitch holdout, so this is an internal consistency probe rather than independent unseen-recording validation.
+
+The evidence supports exploring *selective* recipe learning only when distinct-pitch observations corroborate it. A low internal consistency error may reflect grouping selection bias or a consistently wrong pitch basis, not an independently isolated instrument. A likely next discriminating experiment is whether cross-pitch consistency predicts the gain of learned spectra over presets on independently held-out source recordings, with separate envelope and spectral adoption decisions. Do not deploy blind learning globally yet.
+
+Timing: first engine run ~13.9s wall for eight serial cases including rendering; audit 4.82s. Factor-only additional audit ~3.6s. Reuse templates for local decisions rather than rerun NMF. Production viewer and engine unchanged.
