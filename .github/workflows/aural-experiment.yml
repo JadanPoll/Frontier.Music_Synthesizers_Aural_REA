@@ -1,4 +1,4 @@
-name: Parametric drum resonance reconstruction probe
+name: Recurring attack and resonance consistency audit
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: 83ddd9fedc70fdb286d1ba1bbed7fb85058960d0
-      - name: Test damped resonators on recorded drum remixes
+      - name: Test recurrence and measured decay gates against recorded sources
         run: |
           python -m pip install -q numpy scipy imageio-ffmpeg
           python - <<'PY'
@@ -129,10 +129,55 @@ jobs:
             out[start:stop]+=scale*synth
             events.append({'time':round(t/sr,4),'frequencies':[round(float(f[j]),2) for j in cand],'decay_seconds':tau,'coefficients':[round(float(a*scale),6) for a in co],'duration':round(len(q)/sr,4)})
            return out,events
+          def recurrence_resonators(base,body):
+           # Fit ordinary resonators first; use a second pass to test frequency consistency
+           # across distinct events with similar early broadband attack fingerprints.
+           _,events=resonators(base,body)
+           out={k:np.zeros(len(base)) for k in ['recurrence','decay','both','recurrence_only']}
+           if not events:return out,{'events':0,'accepted':{k:0 for k in out}}
+           # Spectral-envelope signatures of observed attacks, normalized independently of level.
+           sos=signal.butter(3,[35,220],btype='bandpass',fs=sr,output='sos')
+           residual=signal.sosfiltfilt(sos,body-base)
+           features=[]; fits=[]; scores=[]
+           for e in events:
+            t=round(e['time']*sr); start=max(0,t-160); n=round(e['duration']*sr); stop=min(len(base),start+n); n=stop-start
+            q=residual[start:stop]; times=np.arange(n)/sr
+            taper=np.minimum(times/.008,1)*np.minimum((times[-1]-times)/.025,1)
+            tau=e['decay_seconds']; f=e['frequencies']; co=np.array(e['coefficients'])
+            mat=np.stack([fun(2*np.pi*j*times)*np.exp(-times/tau)*taper for j in f for fun in (np.cos,np.sin)],axis=1)
+            y=mat@co
+            # Use relative decay measured in the observed residual, not the imposed synth envelope.
+            a=int(.035*sr); b=min(n,int(.09*sr)); c=min(n,int(.14*sr)); d=min(n,int(.20*sr))
+            decay=20*np.log10((rms(q[c:d])+eps)/(rms(q[a:b])+eps)) if d>c and b>a else 0
+            # Spectral envelope of HPSS onset in coarse bands; avoids defining similarity by the proposed tail itself.
+            attack=base[max(0,t-160):min(len(base),t+800)]
+            spec=abs(np.fft.rfft(attack*np.hanning(len(attack)),n=2048))**2
+            ff=np.fft.rfftfreq(2048,1/sr); edges=[80,180,350,700,1400,2800,5600,8001]
+            feat=np.sqrt([spec[(ff>=lo)&(ff<hi)].sum() for lo,hi in zip(edges,edges[1:])]); feat=feat/max(np.linalg.norm(feat),eps)
+            features.append(feat); fits.append((start,stop,y)); scores.append(decay)
+           accepted={k:0 for k in out}
+           for i,e in enumerate(events):
+            # Each candidate mode needs support from another temporally distinct, similar attack.
+            # Compare the dominant mode (largest paired coefficient norm), not arbitrary shared harmonics.
+            fi=e['frequencies'][int(np.argmax(np.linalg.norm(np.array(e['coefficients']).reshape(-1,2),axis=1)))]
+            matches=0; similar=0
+            for j,v in enumerate(events):
+             if i==j or abs(e['time']-v['time'])<.2:continue
+             if np.dot(features[i],features[j])<.90:continue
+             similar+=1
+             fj=v['frequencies'][int(np.argmax(np.linalg.norm(np.array(v['coefficients']).reshape(-1,2),axis=1)))]
+             if abs(fi-fj)<=max(5,.07*fi):matches+=1
+            recur=matches>=1 and matches/max(similar,1)>=.25
+            decays=scores[i]<=-3
+            start,stop,y=fits[i]
+            for k,ok in [('recurrence',recur),('decay',decays),('both',recur and decays),('recurrence_only',matches>=1)]:
+             if ok:out[k][start:stop]+=y;accepted[k]+=1
+           return out,{'events':len(events),'accepted':accepted}
           def variants(m,anchor):
            ys,_=compare(m,anchor); base=ys['HPSS']; hybrid=ys['hp_plus_both']; body=ys['aligned_local']
            a,ae=resonators(base,body); b,be=resonators(base,hybrid)
-           return {'HPSS':base,'hybrid':hybrid,'aligned_local':body,'resonator_body':base+a,'resonator_hybrid':base+b}, {'body':ae,'hybrid':be}
+           rr,stats=recurrence_resonators(base,body)
+           return {'HPSS':base,'hybrid':hybrid,'aligned_local':body,'resonator_body':base+a,'resonator_hybrid':base+b,**{k:base+v for k,v in rr.items()}}, {'body':ae,'hybrid':be,'gates':stats}
           sos=signal.butter(3,180,btype='lowpass',fs=sr,output='sos')
           def metrics(y,d,o,m):
            v=measure(y,d,o,m); a,b,c=[signal.sosfiltfilt(sos,z) for z in (y,d,o)]
@@ -162,7 +207,7 @@ jobs:
             anchor=max(anchors,key=lambda a:np.dot(f,fingerprint(a)))
            for ratio in [-6,0,6]:
             dd=dr*rms(accomp)*10**(ratio/20)/max(rms(dr),eps); m=dd+accomp
-            ys,ev=variants(m,anchor); row={'name':name,'condition':condition,'ratio':ratio,'scores':{k:metrics(y,dd,accomp,m) for k,y in ys.items()},'events':{k:len(v) for k,v in ev.items()}}
+            ys,ev=variants(m,anchor); row={'name':name,'condition':condition,'ratio':ratio,'scores':{k:metrics(y,dd,accomp,m) for k,y in ys.items()},'events':{'body':len(ev['body']),'hybrid':len(ev['hybrid']),'gates':ev['gates']}}
             rows.append(row); print('CASE',json.dumps(row),flush=True)
            ys,ev=variants(accomp,anchor); negatives.append({'name':name,'condition':condition,'output_db':{k:round(db((rms(y)/rms(accomp))**2),2) for k,y in ys.items()},'events':{k:len(v) for k,v in ev.items()}})
           for c in ['organ','piano']:
@@ -170,22 +215,12 @@ jobs:
            for k in methods:
             print('SUMMARY',c,k,json.dumps({**{v:round(float(np.median([r['scores'][k][v] for r in rs])),3) for v in rs[0]['scores'][k]},'paired_delta':round(float(np.median([r['scores'][k]['si_sdri']-r['scores']['HPSS']['si_sdri'] for r in rs])),3),'wins':int(sum(r['scores'][k]['si_sdri']>r['scores']['HPSS']['si_sdri'] for r in rs))}),flush=True)
            print('NEGATIVE',c,json.dumps([r for r in negatives if r['condition']==c]),flush=True)
-          import wave
-          p=pathlib.Path('resonator');p.mkdir(exist_ok=True)
-          parts={}; recipes=[]
           for t in [24,28,32]:
            a=t%16; ys,ev=variants(x[t*sr:(t+4)*sr],x[a*sr:(a+4)*sr])
-           for k,y in ys.items():parts.setdefault(k,[]).append(y)
-           recipes.append({'source_time':t,'events':ev})
-          out={k:np.concatenate(v) for k,v in parts.items()};out['reference']=x[24*sr:36*sr]
-          gain=min(1,.95/max(max(np.max(abs(v)) for v in out.values()),eps))
-          for k,y in out.items():
-           with wave.open(str(p/(k+'.wav')),'wb') as w:
-            w.setparams((1,2,sr,0,'NONE','not compressed'));w.writeframes(np.rint(y*gain*32767).astype('<i2').tobytes())
-          print('ICE_RECIPES',json.dumps([{'time':v['source_time'],'counts':{k:len(z) for k,z in v['events'].items()}} for v in recipes]),flush=True)
-          (p/'results.json').write_text(json.dumps({'rows':rows,'negative':negatives,'recipes':recipes},indent=2))
+           print('ICE',t,json.dumps(ev['gates']),flush=True)
+          pathlib.Path('recurrence-results.json').write_text(json.dumps({'rows':rows,'negative':negatives},indent=2))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: parametric-resonator-probe
-          path: resonator/
+          name: recurrence-metrics
+          path: recurrence-results.json
