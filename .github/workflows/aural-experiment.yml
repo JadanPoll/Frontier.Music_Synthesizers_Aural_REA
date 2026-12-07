@@ -1,4 +1,4 @@
-name: Real multitrack oracle: factor grouping and temporal evidence
+name: Real multitrack oracle - factor grouping and temporal evidence
 on:
   push:
     branches: ['experiment/aural-decomposition']
