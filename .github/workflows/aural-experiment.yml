@@ -1,4 +1,4 @@
-name: Global transcription to acoustic source integration
+name: Note-conditioned separation and counterfactual source muting
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -73,7 +73,7 @@ jobs:
           }
           JS
           node engine.cjs
-      - name: Evaluate global notes and local source ownership
+      - name: Compare constrained and free decomposition with source-edit tests
         run: |
           python -m pip install -q 'basic-pitch==0.4.0' 'librosa>=0.10,<0.12'
           python - <<'PY'
@@ -116,57 +116,99 @@ jobs:
             bands.append((a[:,m].sum(1),b[:,m].sum(1)))
            A=np.stack([v[0] for v in bands],axis=1);B=np.stack([v[1] for v in bands],axis=1);w=1/np.sqrt(np.arange(1,7))
            return np.stack([A[:,0],A@w,np.maximum(A-B,0)@w],axis=1)
+          # Learn pitch-conditioned atoms from global notes jointly with an unconstrained residual.
+          # No reference stem or MIDI is passed into fit(). Evaluate on separate latter half.
+          from scipy.signal import istft
+          from scipy.ndimage import maximum_filter1d
+          def fit(x,events,mode):
+           f,t,z=stft(x,16000,nperseg=2048,noverlap=2048-160);V=abs(z).astype(np.float32)
+           pitches=sorted(set(e['midi'] for e in events));F,T=V.shape;J=len(pitches)
+           masks=np.zeros((J,T),np.float32);prior=np.zeros((F,J),np.float32)
+           for j,n in enumerate(pitches):
+            hz=440*2**((n-69)/12)
+            for h in range(1,20):
+             if hz*h>7500:break
+             prior[:,j]+=np.exp(-.5*((f-hz*h)/max(8,.012*hz*h))**2)/h**.6
+            for e in events:
+             if e['midi']==n:masks[j,(t>=e['t']-.06)&(t<=e['t']+max(.12,e['d'])+.14)]=1
+           # Free residual atoms have identical initialization and budget in all comparisons.
+           rng=np.random.default_rng(91);K=16
+           Wfree=(V[:,rng.choice(T,K,replace=False)]+1e-6).astype(np.float32)
+           if mode=='free':
+            # Match total rank to guided fit, not just residual count.
+            W=(V[:,rng.choice(T,K+J,replace=True)]+1e-6).astype(np.float32);A=np.ones((K+J,T),np.float32)
+           else:
+            W=np.concatenate([prior+1e-7,Wfree],axis=1);A=np.concatenate([masks,np.ones((K,T),np.float32)],axis=0)
+           W/=np.maximum(np.linalg.norm(W,axis=0),eps)
+           H=np.maximum(W.T@V,1e-7)*A
+           # Soft spectral prior prevents an erroneous note atom absorbing arbitrary nonharmonic sound.
+           # The free residual can explain missing and nonpitched events.
+           for step in range(65):
+            H*=((W.T@V)/np.maximum((W.T@W)@H,1e-9))*A
+            W*=((V@H.T)/np.maximum(W@(H@H.T),1e-9))
+            if mode=='guided':
+             W[:,:J]*=(.08+.92*(prior/np.maximum(prior.max(0),eps))**.25)
+            norm=np.maximum(np.linalg.norm(W,axis=0),1e-9);W/=norm;H*=norm[:,None]
+           pred=W@H
+           # Each learned component yields a mask in the original mixture, preserving exact additivity.
+           ys=[]
+           for j in range(W.shape[1]):
+            mask=W[:,j,None]*H[j,None,:]/np.maximum(pred,1e-9)
+            _,y=istft(z*mask,16000,nperseg=2048,noverlap=2048-160)
+            ys.append(y[:len(x)])
+           return np.array(ys),W,H,pitches,float(np.linalg.norm(V-pred)/max(np.linalg.norm(V),eps))
+          def mapping(Y,S):
+           a=Y[:,:160000];b=S[:,:160000]
+           q=(a@b.T)**2/np.maximum((a*a).sum(1)[:,None]*(b*b).sum(1)[None,:],eps)
+           return np.argmax(q,axis=1)
+          def mute_metrics(Y,S,owners,active):
+           # Oracle calibration mapping held fixed; compare target contribution and collateral
+           # contribution in the evaluation half. No per-test-source factor selection.
+           out=[]
+           S=S[:,160000:];Y=Y[:,160000:]
+           for j in active:
+            target=S[j];others=S.sum(0)-target
+            y=Y[owners==j].sum(0) if np.any(owners==j) else np.zeros_like(target)
+            # Direct counterfactual: muting target should subtract exactly its true waveform.
+            err=np.linalg.norm(y-target)/max(np.linalg.norm(target),eps)
+            co=np.linalg.lstsq(np.stack([target,others],axis=1),y,rcond=None)[0]
+            out.append({'source':int(j),'relative_edit_error':float(err),'target_gain':float(co[0]),'collateral_gain':float(co[1])})
+           return out
+          def attr(Y,S,events,truth):
+           owners=mapping(Y,S);f,t,P=powers(Y)
+           es=[]
+           for e in events:
+            ev=evidence(P,f,t,e)
+            es.append(dict(e,source=int(owners[np.argmax(ev[:,2])])))
+           tp=sum(len(match([e for e in es if e['source']==j],[e for e in truth if e['source']==j])) for j in range(len(S)))
+           return stats(tp,len(es),len(truth))
           rows=[]
           for c in json.load(open('cases.json')):
-           n=c['name'];x=np.fromfile(n+'.f32','float32');S=np.load(n+'-stems.npy').astype(float);tr=json.load(open(n+'-engine.json'))
-           G=np.stack([np.fromfile(n+'-g'+str(q['id'])+'.f32','float32') for q in tr]).astype(float)
-           # Map each group to its dominant physical source using only first 10 seconds.
-           # Evaluation is disjoint; this mapping is an oracle evaluation aid, not runtime classification.
-           gs=G[:,:160000];ss=S[:,:160000]
-           corr=(gs@ss.T)**2/np.maximum((gs*gs).sum(1)[:,None]*(ss*ss).sum(1)[None,:],eps)
-           mapping=np.argmax(corr,axis=1);quality=corr.max(1)
+           n=c['name'];x=np.fromfile(n+'.f32','float32');S=np.load(n+'-stems.npy').astype(np.float32)
+           tr=json.load(open(n+'-engine.json'));G=np.stack([np.fromfile(n+'-g'+str(q['id'])+'.f32','float32') for q in tr])
            truth=[dict(e,source=j) for j,r in enumerate(c['refs']) for e in r['notes'] if valid(e)]
-           # Collapse within-source duplicate events, preserve actual simultaneous notes from distinct sources.
            truth=[e for j in range(len(S)) for e in dedup([e for e in truth if e['source']==j])]
-           globaltruth=dedup(truth)
+           active=[j for j,r in enumerate(c['refs']) if len([e for e in truth if e['source']==j])>=3 and np.linalg.norm(S[j,160000:])>1e-4]
            wavfile.write('bp-input.wav',16000,x/max(1.,float(abs(x).max())))
            _,_,events=predict('bp-input.wav',model)
            bp=dedup([dict(t=float(a),d=float(b-a),midi=int(p),velocity=int(v*127)) for a,b,p,v,_ in events])
-           bp=[e for e in bp if valid(e)]
-           # For a globally correct event, allow any matching true source if unison is ambiguous.
-           gp=match(bp,globaltruth);owners={i:{e['source'] for e in truth if e['midi']==bp[i]['midi'] and abs(e['t']-bp[i]['t'])<=.075} for i,j in gp}
-           f,t,P=powers(G);_,_,SP=powers(S)
-           chosen={k:[] for k in ['fundamental','harmonic','novelty','harmonic_support','stem_oracle','harmonic_abstain']}
-           covered=0;upper=0;correct={k:0 for k in chosen};accepted={k:0 for k in chosen}
-           for i,e in enumerate(bp):
-            A=evidence(P,f,t,e);B=evidence(SP,f,t,e)
-            supports=np.array([any(not v.get('noise') and v['midi']==e['midi'] and abs(v['t']-e['t'])<=.12 for v in q['events']) for q in tr])
-            scores=A[:,1]*(1+.5*supports)
-            g=np.argmax(A[:,1]);rank=np.sort(A[:,1]);margin=float(rank[-1]/max(rank[-2] if len(rank)>1 else 0,eps))
-            picks={'fundamental':int(mapping[np.argmax(A[:,0])]),'harmonic':int(mapping[g]),'novelty':int(mapping[np.argmax(A[:,2])]),'harmonic_support':int(mapping[np.argmax(scores)]),'stem_oracle':int(np.argmax(B[:,1])),'harmonic_abstain':int(mapping[g]) if margin>=1.5 else None}
-            if i in owners:
-             covered+=1;upper+=int(bool(owners[i]&set(mapping)))
-            for k,j in picks.items():
-             if j is None:continue
-             chosen[k].append(dict(e,source=j))
-             if i in owners:accepted[k]+=1;correct[k]+=int(j in owners[i])
-           def source_tp(es):return sum(len(match([e for e in es if e['source']==j],[e for e in truth if e['source']==j])) for j in range(len(S)))
-           native=[dict(e,source=int(mapping[g])) for g,q in enumerate(tr) for e in q['events'] if not e.get('noise') and valid(e)]
-           native=[e for j in range(len(S)) for e in dedup([e for e in native if e['source']==j])]
-           print('MAPPING',n,json.dumps({'groups':len(G),'sources':len(S),'mapped_sources':len(set(mapping)),'median_squared_corr':float(np.median(quality)),'correct_global':covered,'representable':upper,'global_bp':stats(len(gp),len(bp),len(globaltruth))}),flush=True)
-           allchoices={'native':native,**chosen}
-           for k,es in allchoices.items():
-            v=stats(source_tp(es),len(es),len(truth))
-            row={'song':n,'method':k,**v,'correct_owner':correct.get(k,0),'matched_accepted':accepted.get(k,0),'matched_global':covered}
-            rows.append(row);print('RESULT',json.dumps(row),flush=True)
-          for k in rows[0:]:
-           if k['song']!=rows[0]['song']:break
-           name=k['method'];rr=[r for r in rows if r['method']==name]
-           v=stats(sum(r['tp'] for r in rr),sum(r['pred'] for r in rr),sum(r['truth'] for r in rr))
-           print('TOTAL',name,json.dumps({**v,'correct_owner':sum(r['correct_owner'] for r in rr),'matched_accepted':sum(r['matched_accepted'] for r in rr),'matched_global':sum(r['matched_global'] for r in rr)}),flush=True)
-          json.dump(rows,open('attribution-results.json','w'))
+           bptest=[e for e in bp if valid(e)]
+           # Correct note inventory supplied ONLY to upper-bound the guided representation.
+           oracle=dedup([e for r in c['refs'] for e in r['notes']])
+           variants={'production':(G,None)}
+           for k,events,mode in [('free_rank_matched',bp,'free'),('guided',bp,'guided'),('oracle_guided',oracle,'guided')]:
+            Y,W,H,notes,loss=fit(x,events,mode);variants[k]=(Y,loss)
+            print('FIT',n,k,json.dumps({'atoms':len(Y),'loss':loss,'pitch_count':len(notes)}),flush=True)
+           for k,(Y,loss) in variants.items():
+            o=mapping(Y,S);mm=mute_metrics(Y,S,o,active);a=attr(Y,S,bptest,truth)
+            print('RESULT',n,k,json.dumps({'notes':a,'mute_median_error':float(np.median([v['relative_edit_error'] for v in mm])),'target_gain':float(np.median([v['target_gain'] for v in mm])),'collateral_gain':float(np.median([abs(v['collateral_gain']) for v in mm])),'sources':len(mm),'mapped':len(set(o))}),flush=True)
+            rows.append({'song':n,'method':k,'notes':a,'edits':mm})
+          for k in variants:
+           rr=[r for r in rows if r['method']==k];mm=[v for r in rr for v in r['edits']];a=stats(sum(r['notes']['tp'] for r in rr),sum(r['notes']['pred'] for r in rr),sum(r['notes']['truth'] for r in rr))
+           print('TOTAL',k,json.dumps({'notes':a,'mute_median_error':float(np.median([v['relative_edit_error'] for v in mm])),'target_gain':float(np.median([v['target_gain'] for v in mm])),'collateral_gain':float(np.median([abs(v['collateral_gain']) for v in mm])),'sources':len(mm)}),flush=True)
+          json.dump(rows,open('note-guided-edit-results.json','w'))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: attribution-metrics
-          path: attribution-results.json
+          name: note-guided-edit-metrics
+          path: note-guided-edit-results.json
