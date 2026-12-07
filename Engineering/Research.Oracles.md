@@ -80,3 +80,36 @@ Experiment: [independent piano/drum multitrack validation](https://github.com/Ja
 | [mirdata](https://github.com/mir-dataset-loaders/mirdata) | Existing loaders, indexes, annotation formats and validation for many MIR corpora | Avoid rebuilding corpus-specific ingestion |
 
 Do not treat model-separated sources as independent clean reference stems (e.g. separated piano outputs supplied by the Jazz Trio Database). DSD100 substantially overlaps MUSDB18 by construction; a second corpus name does not guarantee independent evaluation. A real oracle requires a reference acquisition mechanism independent of our inference task. These resources are catalogued, not all downloaded or experimentally exercised.
+
+
+## Completed independent MDB Drums validation
+
+[Successful run 47763700508](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47763700508), workflow commit 112364746a4cae079074e90fbcefd7667b98f172, engine pinned 9fde229905c295215d06274a44d267db68c752e8. Downloaded and decoded all processed stems for the six metadata-selected MusicDelta tracks directly from the MDBDrums GitHub repository. Full recordings 49.386–103.779s, paired opening excerpts 6.803s. The six tracks are independent of the particular twelve MUSDB training excerpts, but share MusicDelta recording provenance and jazz instrumentation. No test tuning. Re-ran the previous MUSDB extraction and model fit for comparison.
+
+| Oracle selector | Full SI-SDR improvement dB | Full drum/piano projected power ratio dB | Full drum projection gain | Short SI-SDR improvement dB |
+|---|---:|---:|---:|---:|
+| Best existing group | 2.328 | 6.875 | .395 | 1.768 |
+| Best greedy subset within best group | 8.652 | 11.727 | .370 | 13.831 |
+| Greedy union across all factors | 8.717 | 11.251 | .530 | 13.837 |
+| Greedy union across existing groups | 2.893 | 1.975 | .556 | 2.967 |
+
+All entries are medians over six songs per duration; SI-SDRi relative to the respective input mixture. Projection uses simultaneous least squares onto the decoded reference stems, and measures only explained component power, not the unmodeled residual. Gain is a linear amplitude coefficient, not percent of all audible drum information. Oracle selection maximizes SI-SDR against true drums, not the piano ratio; those objectives can disagree (CoolJazz full group-union vs unrestricted factor union shows why).
+
+Full-recording per-song best group -> best subset within group: BebopJazz 9.585->14.695; CoolJazz 10.568->10.568; FunkJazz 1.301->6.735; ModalJazz 2.509->12.285; SwingJazz 2.148->2.148; LatinJazz -.036->-.036 dB. BebopJazz projected drum/piano ratio 1.797->15.601 dB; FunkJazz -3.468->13.518; ModalJazz 8.948->18.381. SwingJazz and LatinJazz benefit only from going beyond the best group (full oracle unions +6.578 and +2.753 respectively). This distinguishes contaminated grouping, distributed recoverable factors, and genuinely difficult factorization. Within-group refinement cannot repair all cases.
+
+Grouping threshold and decay veto comparisons (pool six full and six short cases; paired observations, not independent sample count):
+
+| Mechanism | Best group SI-SDRi | Greedy group union SI-SDRi | Group count |
+|---|---:|---:|---:|
+| Current .10 | 2.328 | 2.893 | 7.5 |
+| .025 | 5.311 | 6.767 | 12.5 |
+| .05 | 2.796 | 3.976 | 10.5 |
+| .075 | 2.796 | 3.006 | 9 |
+| Decay veto 4dB | 9.120 | 9.250 | 11 |
+| Decay veto 8dB | 8.700 | 8.896 | 10 |
+| Decay veto 12dB | 7.878 | 8.005 | 9 |
+| Singleton | 11.044 | 11.492 | 16 |
+
+Same regularized classifier trained on MUSDB excerpts only; evaluate externally on MDB full/short pairs. Weighted factor AUC static .728, dynamic .882. Soft probability-weighted factor sum median SI-SDRi -.295 -> +2.165dB; hard .5 gate -.348 -> +3.550dB. Median admitted factors 3 in both. This materially supports the incremental value of temporal features in this specific domain, unlike earlier within-MUSDB waveform results. Still modest vs oracle, and not validation of automatic source assignment or universal thresholds. Duration differences are confounded by arrangement content, production hop and training frame coverage; this paired comparison is not a controlled duration-only intervention.
+
+Decision: maintain original grouping by default; strong case for selectively exposing and recombining raw constituents, especially in percussion/pitched-instrument mixtures. Test a user-requested drum refinement suggestion before global adoption. New temporal descriptors were computed on rendered factors at short STFT resolution, so their browser compute cost is unmeasured. No production algorithm or UI change. Future validation: non-MusicDelta piano/drum sessions (MoisesDB or other licensed multitrack corpus), drum-free controls, and class-level hit timing from MDB annotations. Annotation evaluation not run here. Do not turn an oracle improvement into a claimed blind-separation improvement.
