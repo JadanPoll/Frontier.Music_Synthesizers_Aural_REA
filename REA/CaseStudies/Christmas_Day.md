@@ -13,3 +13,9 @@
 **B.** A human-recognized percussion label should allow a distinct hit representation rather than automatically reinterpret spectral peaks as notes. The best automatic rule is still open; use [C-RHYTHM-01](../Benchmarks/Musical_Instructions.md) for the synchronized-onset confound.
 
 **Next question.** With the layer toggles and manual labels, can we recover useful rhythmic instructions and preserve actual pitched material in an 8-bit reconstruction? Compare original, extracted and same-patch reconstructed passages by listening. Do not convert labels into automatic drum classes or promise exact source identity.
+
+## C-XMAS-03 — musical coupling and hierarchical identity differ
+
+Gemini's latest listening report proposes bass, drums, organ/chords and a bell-like lead; a sparse high-register ending after ~115–116s. It reports a -51.8dB group0 prominence change in the v0.6.12 trace; the latest raw JSON was not independently inspected here. This motivates inspecting the outro as a potentially exposed occurrence, not assigning its audio to a verified instrument.
+
+Reinspection of the actual earlier v0.6.1 user-exported JSON: seven groups, 21 pairs, nine with nonempty relation reasons, seven with synchronized attacks, zero hierarchical attachments. Zero-based pairs (0,3) share attacks and phrase activity; (0,5),(1,2) similar harmonic timbre; (2,3),(2,5),(2,6),(3,5),(3,6),(5,6) synchronized attacks. Current viewer renderRelated exposes up to four reason-bearing pairs on focus, and renderLayerPanel highlights reason-bearing related rows irrespective of attachment. Gemini's inference from empty associations to discarded relationships is incorrect. Named anchors are prioritized, not required. Do not relax attachment into a general rhythmic-coupling gate: shared rhythm does not establish one source. Investigate discoverability and time-local coupling before changing gates. No new UI or separation change on this observation alone.
