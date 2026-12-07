@@ -387,13 +387,13 @@ function templateNotes(W,k){
   let best=null;
   for(const root of roots){
    let score=0,fund=0,count=0,parts=[],power=0;
-   for(const p of peaks){if(p.left<.035*peak)continue;const h=Math.max(1,Math.round(p.hz/root)),err=Math.abs(p.hz-h*root);
-    if(h>16||err>Math.max(hz*.45,p.hz*.012))continue;
+   for(const p of peaks){if(p.left<.06*peak)continue;const h=Math.max(1,Math.round(p.hz/root)),err=Math.abs(p.hz-h*root);
+    if(h>16||err>Math.max(hz,p.hz*.02))continue;
     if(h===1)fund=Math.max(fund,p.left);count++;parts.push(p);score+=p.left*p.left/Math.sqrt(h);power+=p.left*p.left;
    }
-   // A missing fundamental is only admissible with several independent harmonics.
-   if(fund<.08*peak&&count<3)continue;
-   if(power<Math.max(total*.035,peak*peak*.035))continue;
+   // Conservative: avoid inventing a subharmonic from several chord notes.
+   if(fund<.08*peak)continue;
+   if(power<Math.max(total*.055,peak*peak*.06))continue;
    if(!best||score>best.score)best={root,score,parts,power,fund};
   }
   if(!best)break;
@@ -414,7 +414,7 @@ function inferPalette(g,fp,templates){
  tonal/=Math.max(EPS,weight);attack/=Math.max(EPS,weight);
  const patterns={sine:[1,0,0,0,0,0,0,0,0,0,0,0],triangle:Array.from({length:12},(_,i)=>i%2===0?1/(i+1)**2:0),pulse:Array.from({length:12},(_,i)=>i%2===0?1/(i+1):0),saw:Array.from({length:12},(_,i)=>1/(i+1))};
  let match='triangle',score=-1;for(const [name,v] of Object.entries(patterns)){const c=cosine(h,v);if(c>score){match=name;score=c;}}
- return {match,similarity:Math.max(0,score),tonal,attack};
+ return {match,similarity:Math.max(0,score),tonal,attack,harmonics:Array.from(h)};
 }
 function noteEvents(series,dt,start,stop){
  const out=[];let top=0;for(const a of series)for(let v of a)top=Math.max(top,v);
@@ -451,12 +451,47 @@ function transcribe(){
  return {duration,dt,tracks,method:'factor-template harmonic peaks + activation events'};
 }
 
+// Render note events through a small, replaceable palette, not an audio-to-audio model.
+function synthesize(tracks,from,duration){
+ const len=Math.max(1,Math.ceil(Math.min(300,duration)*SR)),out=new Float32Array(len),end=from+len/SR,cache=new Map(),SIZE=2048;
+ function table(p,m){
+  const key=p.id+':'+m;if(cache.has(key))return cache.get(key);
+  const a=new Float32Array(SIZE),hz=440*2**((m-69)/12);
+  for(let i=0;i<SIZE;i++){let v=0;for(let k=0;k<p.harmonics.length;k++)if(hz*(k+1)<SR*.47)v+=p.harmonics[k]*Math.sin(2*Math.PI*(k+1)*i/SIZE);a[i]=v;}
+  let peak=0;for(let v of a)peak=Math.max(peak,Math.abs(v));for(let i=0;i<SIZE;i++)a[i]/=Math.max(peak,EPS);cache.set(key,a);return a;
+ }
+ let count=0,seed=123456789;
+ const mixScale=.55/Math.sqrt(Math.max(1,tracks.length));
+ for(const tr of tracks)for(const e of tr.events){
+  const p=e.noise?tr.noise:tr.patch;if(!p)continue;
+  const noteEnd=e.t+e.d,tail=Math.max(.005,p.release);
+  if(noteEnd+tail<=from||e.t>=end)continue;
+  const a=Math.max(0,Math.floor((e.t-from)*SR)),b=Math.min(len,Math.ceil((noteEnd+tail-from)*SR));
+  const hz=440*2**((e.midi-69)/12),vol=(e.velocity/127)*mixScale*(tr.gain??1),tab=p.kind==='tone'?table(p,e.midi):null;
+  const att=Math.max(.002,p.attack),dec=Math.max(.005,p.decay),sustain=p.sustain;
+  function envelope(t){return t<att?t/att:sustain+(1-sustain)*Math.exp(-3*(t-att)/dec);}
+  const held=envelope(e.d);
+  for(let i=a;i<b;i++){
+   const t=from+i/SR-e.t;if(t<0)continue;
+   const env=t<e.d?envelope(t):held*Math.max(0,1-(t-e.d)/tail);
+   let v=0;
+   if(p.kind==='noise'){seed=(Math.imul(seed,1664525)+1013904223)>>>0;v=seed/2147483648-1;}
+   else if(p.kind==='bell'){let norm=0;for(const [ratio,amp] of p.partials||[]){if(hz*ratio<SR*.47){v+=amp*Math.sin(2*Math.PI*hz*ratio*t)*Math.exp(-t*ratio*.9);norm+=Math.abs(amp);}}v/=Math.max(1,norm);}
+   else{const q=(t*hz%1)*SIZE,j=Math.floor(q);v=tab[j]*(1-(q-j))+tab[(j+1)%SIZE]*(q-j);}
+   out[i]+=v*env*vol;
+  }count++;
+ }
+ let peak=0;for(let v of out)peak=Math.max(peak,Math.abs(v));const gain=Math.min(1,.90/Math.max(EPS,peak));if(gain<1)for(let i=0;i<len;i++)out[i]*=gain;
+ return {samples:out,count};
+}
+
 onmessage=e=>{
  const m=e.data;
  try{
   if(m.kind==='analyze'){state=null;discover(m.samples);}
   else if(m.kind==='preview'){const samples=render(m.id,m.start,m.duration,m.other);postMessage({kind:'preview',request:m.request,id:m.id,start:m.start,other:m.other,samples},[samples.buffer]);}
   else if(m.kind==='notes'){postMessage({kind:'notes',request:m.request,...transcribe()});}
+  else if(m.kind==='synthesize'){const p=synthesize(m.tracks,m.start,m.duration);postMessage({kind:'synthesize',request:m.request,start:m.start,count:p.count,samples:p.samples},[p.samples.buffer]);}
   else if(m.kind==='compare'){const c=comparePassages(m.a,m.b,m.duration);postMessage({kind:'compare',request:m.request,...c},c.clips.map(q=>q.buffer));}
   else if(m.kind==='labels'){
    if(!state)throw Error('Layer analysis is not ready.');
