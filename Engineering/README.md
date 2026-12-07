@@ -1,5 +1,7 @@
 Dealling with actual technical breakdowns like the mathematics or electrical engineering of synths, 8-bit game music, actual code studies etc
 
+Research conclusions and benchmark certificates live in [REA](../REA/README.md). This directory owns implementation and UI contracts; archived detailed experimental records are linked from the certificates.
+
 ## Perceptual co-activation and REM subtraction
 
 A viewer should rapidly evoke the consequential things an expert sees, hears or feels, and the relationships that tell an expert where to navigate next. This is a design analogy to reverse-engineered neural activation, not a claim about measured neural activity.
