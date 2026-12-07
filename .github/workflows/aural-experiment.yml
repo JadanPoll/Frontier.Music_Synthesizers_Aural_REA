@@ -1,4 +1,4 @@
-name: BabySlakh independent composition oracle
+name: Frequency weighted KL canary
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -8,134 +8,99 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     env:
       OPENBLAS_NUM_THREADS: 1
       OMP_NUM_THREADS: 1
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 638e5d5b1a8bd06a5bb6b089226543d2103d01a5
+          ref: 3830951b680ef61da0676b3c324c2cc7ce8eaeff
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - name: Fetch reference archive and run actual engine
+      - name: Reuse real oracle and compare three weights
         run: |
-          python -m pip install -q 'numpy<2' scipy pretty_midi pyyaml
-          curl -fL --retry 2 --max-time 240 -o baby.tar.gz 'https://zenodo.org/records/4603870/files/babyslakh_16k.tar.gz?download=1'
-          echo '311096dc2bde7d61c97e930edbfc7f78  baby.tar.gz' | md5sum -c -
-          cat > prepare.py <<'PY'
-          import tarfile,pathlib,re,json,yaml,pretty_midi,numpy as np
-          from scipy.io import wavfile
-          ids={1,6,11,16}
-          with tarfile.open('baby.tar.gz','r:gz') as tar:
-           for m in tar:
-            match=re.search(r'Track(\d{5})/',m.name)
-            if match and int(match[1]) in ids and m.isfile() and not '..' in pathlib.PurePosixPath(m.name).parts:
-             p=pathlib.Path('baby')/pathlib.PurePosixPath(m.name).relative_to('/') if m.name.startswith('/') else pathlib.Path('baby')/m.name
-             p.parent.mkdir(parents=True,exist_ok=True)
-             p.write_bytes(tar.extractfile(m).read())
-          cases=[]
-          for meta in sorted(pathlib.Path('baby').rglob('metadata.yaml')):
-           name=meta.parent.name
-           if not re.fullmatch(r'Track\d{5}',name):continue
-           d=yaml.safe_load(meta.read_text());stems=[];refs=[]
-           for k,v in sorted(d['stems'].items()):
-            wav=meta.parent/'stems'/(k+'.wav');mid=meta.parent/'MIDI'/(k+'.mid')
-            if not wav.exists():continue
-            rate,y=wavfile.read(wav);assert rate==16000
-            if y.dtype.kind=='i':y=y.astype(np.float32)/float(2**(8*y.dtype.itemsize-1))
-            else:y=y.astype(np.float32)
-            if y.ndim>1:y=y.mean(1)
-            if not mid.exists():raise ValueError('Missing aligned MIDI '+str(mid))
-            pm=pretty_midi.PrettyMIDI(str(mid));notes=[dict(t=float(n.start),d=float(n.end-n.start),midi=int(n.pitch),velocity=int(n.velocity),noise=bool(i.is_drum)) for i in pm.instruments for n in i.notes]
-            stems.append(y);refs.append(dict(id=k,family=v['inst_class'],drum=v['is_drum'],notes=notes))
-           N=min(map(len,stems));start=min(8*16000,max(0,N-20*16000));end=min(N,start+20*16000);a=np.array([y[start:end] for y in stems]);t0=start/16000;duration=(end-start)/16000
-           for ref in refs:
-            ref['notes']=[dict(n,t=n['t']-t0) for n in ref['notes'] if t0<=n['t']<t0+duration and n['t']+n['d']<=t0+duration]
-           a.sum(0).astype('float32').tofile(name+'.f32');np.save(name+'-stems.npy',a)
-           # one clean pitched stem per song, first in metadata with at least 8 complete notes
-           eligible=[j for j,ref in enumerate(refs) if not ref['drum'] and len(ref['notes'])>=8 and np.sqrt(np.mean(a[j]**2))>1e-5]
-           if eligible:
-            j=eligible[0];a[j].astype('float32').tofile(name+'-clean.f32')
-           else:j=None
-           cases.append(dict(name=name,refs=refs,clean=j,duration=duration))
-           print('SOURCE',name,duration,[(r['id'],r['family'],len(r['notes'])) for r in refs],flush=True)
-          assert len(cases)==4,len(cases)
-          json.dump(cases,open('cases.json','w'))
+          python -m pip install -q 'numpy<2'
+          echo '[]' > cases.json
+          curl -fL --retry 2 -o musdb.zip https://github.com/sigsep/sigsep-mus-db/releases/download/v0.4.0/MUSDB18-7-STEMS.zip
+          echo 'dc2bdfac5b46ce742bd60009866758a5  musdb.zip' | md5sum -c -
+          cat > real.py <<'PY'
+          import pathlib,subprocess,json,zipfile,numpy as np
+          with zipfile.ZipFile('musdb.zip') as z:
+           files=sorted(n for n in z.namelist() if '/test/' in '/'+n and n.endswith('.stem.mp4'))
+           assert len(files)>=12, (len(files),z.namelist()[:10])
+           # Systematic sampling across the test split, not results-selected.
+           chosen=[files[i] for i in np.linspace(0,len(files)-1,12,dtype=int)]
+           cases=json.load(open('cases.json'))
+           for i,name in enumerate(chosen):
+            p=pathlib.Path(z.extract(name,'musdb'));a=[]
+            for k in range(5):
+             y=subprocess.check_output(['ffmpeg','-v','error','-i',str(p),'-map',f'0:a:{k}','-ac','1','-ar','16000','-f','f32le','-'])
+             a.append(np.frombuffer(y,dtype='<f4'))
+            n=min(map(len,a));a=np.array([v[:n] for v in a]);key=f'mus-{i:02d}'
+            # Use sum of reference stems to avoid independent AAC mixture encode mismatch.
+            a[1:].sum(0).astype('float32').tofile(key+'.f32')
+            np.save(key+'-drums.npy',a[1]);np.save(key+'-stems.npy',a[2:])
+            cases.append(dict(name=key,kind='known',title=p.name,duration=n/16000))
+            print('MUS_SOURCE',key,p.name,n, 'mix_mismatch',float(np.linalg.norm(a[0]-a[1:].sum(0))/max(1e-9,np.linalg.norm(a[0]))),flush=True)
+           json.dump(cases,open('cases.json','w'))
           PY
-          python -u prepare.py
+          python -u real.py
           cat > engine.cjs <<'JS'
-          const fs=require('fs'),code=fs.readFileSync('Engineering/layer-engine.js','utf8'),f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,render,transcribe,synthesize,getState:()=>state};')(()=>{}),palette=JSON.parse(fs.readFileSync('MIDI_Pallete/palette.json','utf8')).patches,patch=palette.find(p=>p.id==='pulse'),noise=palette.find(p=>p.id==='noise');
-          function read(name){const b=fs.readFileSync(name+'.f32');return new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength));}
+          const fs=require('fs'),source=fs.readFileSync('Engineering/layer-engine.js','utf8');
+          const needle='const W=fit(small,L),H=project(V,W,T),{groups,relations,diagnostics}=buildGroups(W,H,T,hop,x.length);';
+          if(!source.includes(needle))throw Error('engine anchor changed');
+          function worker(weight){
+           const patch='const weight=f=>f*SR/N>=2000?'+weight+':1; const weighted=V.slice(); for(let f=0;f<F;f++){const w=weight(f);if(w!==1){for(let t=0;t<T;t++)weighted[f*T+t]*=w;for(let t=0;t<L;t++)small[f*L+t]*=w;}} const W=fit(small,L),H=project(weighted,W,T);for(let f=0;f<F;f++)for(let k=0;k<K;k++)W[f*K+k]/=weight(f);normalize(W,H,T);const {groups,relations,diagnostics}=buildGroups(W,H,T,hop,x.length);';
+           // Baseline is unmodified. Candidate rescales before learning then restores original units.
+           const code=weight===1?source:source.replace(needle,patch);
+           let ready;const f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,render,getState:()=>state};')(m=>{if(m.kind==='ready')ready=m;});
+           return {f,getReady:()=>ready};
+          }
           for(const c of JSON.parse(fs.readFileSync('cases.json'))){
-           const x=read(c.name),start=Date.now();f.discover(x);const st=f.getState(),groups=st.groups,notes=f.transcribe();
-           for(const g of groups){const y=f.render(g.id,0,c.duration);fs.writeFileSync(c.name+'-g'+g.id+'.f32',Buffer.from(y.buffer));}
-           for(let k=0;k<16;k++){st.groups=[{id:k,members:[k]}];const y=f.render(k,0,c.duration);fs.writeFileSync(c.name+'-f'+k+'.f32',Buffer.from(y.buffer));}
-           st.groups=groups;
-           let clean=null;if(c.clean!==null){f.discover(read(c.name+'-clean'));clean=f.transcribe();}
-           function chip(events,name){const y=f.synthesize([{patch,noise,events:events.filter(e=>!e.noise)}],0,c.duration).samples;fs.writeFileSync(name+'.f32',Buffer.from(y.buffer));}
-           chip(notes.tracks.flatMap(t=>t.events),c.name+'-pred-chip');chip(c.refs.filter(r=>!r.drum).flatMap(r=>r.notes),c.name+'-ref-chip');
-           fs.writeFileSync(c.name+'-notes.json',JSON.stringify({groups:groups.map(g=>({id:g.id,members:g.members})),notes,clean}));console.log('ENGINE',c.name,Date.now()-start);
+           const b=fs.readFileSync(c.name+'.f32'),x=new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength));
+           for(const weight of [1,2,4]){
+            const {f,getReady}=worker(weight),start=Date.now();f.discover(x);const ms=Date.now()-start,st=f.getState(),groups=st.groups,ready=getReady(),prefix=c.name+'-w'+weight;
+            for(let k=0;k<16;k++){st.groups=[{id:k,members:[k]}];const y=f.render(k,0,x.length/16000);fs.writeFileSync(prefix+'-f'+k+'.f32',Buffer.from(y.buffer));}
+            st.groups=groups;fs.writeFileSync(prefix+'.json',JSON.stringify({ms,groups:groups.map(g=>g.members),fit:ready.diagnostics.modelFit.totals,global:ready.meta.magnitudeMismatch}));
+            console.log('ENGINE',prefix,ms,groups.length,JSON.stringify(ready.diagnostics.modelFit.totals));
+           }
           }
           JS
           node engine.cjs
           cat > audit.py <<'PY'
           import json,numpy as np
-          from scipy.optimize import linear_sum_assignment
-          from scipy.signal import stft
           E=1e-12
           def sis(y,z):
-           p=np.dot(y,z)**2/(np.dot(z,z)+E);return 10*np.log10((p+E)/max(E,np.dot(y,y)-p))
-          def score(pred,truth,tol=.1):
-           # Match same MIDI pitch one-to-one; prioritize maximum cardinality then onset error.
-           a=[e for e in pred if not e.get('noise')];b=[e for e in truth if not e.get('noise')]
-           hit=0;offset=0
-           for p in set(e['midi'] for e in a+b):
-            x=[e for e in a if e['midi']==p];y=[e for e in b if e['midi']==p]
-            if not x or not y:continue
-            d=abs(np.array([e['t'] for e in x])[:,None]-np.array([e['t'] for e in y]))
-            i,j=linear_sum_assignment(np.where(d<=tol,d,1e6));valid=d[i,j]<=tol
-            hit+=int(valid.sum());offset+=sum(abs(x[u]['t']+x[u]['d']-y[v]['t']-y[v]['d'])<=max(.05,.2*y[v]['d']) for u,v in zip(i[valid],j[valid]))
-           return [hit,len(a),len(b),offset]
-          def read(p):return np.fromfile(p+'.f32','float32').astype(float)
-          def dedup(events,tol=.05):
-           out=[]
-           for e in sorted(events,key=lambda e:e['t']):
-            if e.get('noise'):continue
-            if any(e['midi']==v['midi'] and abs(e['t']-v['t'])<=tol for v in out[-32:]):continue
-            out.append(e)
-           return out
-          def f1(a):return 2*a[0]/max(1,a[1]+a[2])
-          bits=((np.arange(1,65536,dtype=np.uint32)[:,None]>>np.arange(16,dtype=np.uint32))&1).astype(float)
-          rows=[];global_rows=[];clean_rows=[]
+           p=(y@z)**2/(z@z+E);return 10*np.log10((p+E)/max(E,y@y-p))
+          def union(F,z):
+           C=F@F.T;v=F@z;zz=z@z;chosen=[];best=-1
+           while len(chosen)<len(F):
+            opt=[]
+            for i in range(len(F)):
+             if i in chosen:continue
+             ix=chosen+[i];q=v[ix].sum()**2/(C[np.ix_(ix,ix)].sum()+E)/max(E,zz);opt.append((q,i))
+            q,i=max(opt)
+            if q<=best+1e-9:break
+            chosen.append(i);best=q
+           return F[chosen].sum(0)
+          rows=[]
           for c in json.load(open('cases.json')):
-           n=c['name'];x=read(n);S=np.load(n+'-stems.npy').astype(float);m=json.load(open(n+'-notes.json'));F=np.array([read(n+'-f'+str(k)) for k in range(16)]);G=np.array([read(n+'-g'+str(g['id'])) for g in m['groups']]);a=m['notes']['tracks'];byid={t['id']:t['events'] for t in a};C=F@F.T;den=np.sum((bits@C)*bits,axis=1);dot=bits@(F@S.T);q=dot**2/(den[:,None]+E)/(np.sum(S*S,axis=1)[None,:]+E)
-           for j,(ref,z) in enumerate(zip(c['refs'],S)):
-            if np.sqrt(np.mean(z*z))<1e-5 or not ref['notes']:continue
-            best=int(np.argmax([sis(y,z) for y in G]));ev=byid[m['groups'][best]['id']];base=sis(x,z);exact=F[bits[np.argmax(q[:,j])].astype(bool)].sum(0)
-            rec=dict(song=n,source=ref['id'],family=ref['family'],drum=ref['drum'],group=round(sis(G[best],z)-base,3),subset=round(sis(exact,z)-base,3))
-            if not ref['drum']:rec['notes']=score(ev,ref['notes']);rec['f1']=round(f1(rec['notes']),3)
-            rows.append(rec)
-           truth=[e for r in c['refs'] if not r['drum'] for e in r['notes']];pred=[e for t in a for e in t['events']]
-           # Count global note occurrences after collapsing unisons across instruments in both truth and predictions.
-           raw=score(pred,truth);ded=score(dedup(pred),dedup(truth));strict=score(dedup(pred),dedup(truth),.05)
-           global_rows.append(dict(song=n,raw=raw,dedup=ded,strict=strict))
-           if c['clean'] is not None:
-            j=c['clean'];ref=c['refs'][j];cl=score(dedup([e for t in m['clean']['tracks'] for e in t['events']]),ref['notes']);mix=next(r for r in rows if r['song']==n and r['source']==ref['id'])['notes'];clean_rows.append(dict(song=n,family=ref['family'],clean=cl,mix_group=mix))
-           # Same-patch render: chroma-frame cosine, not perceptual equivalence.
-           def chroma(y):
-            f,t,z=stft(y,16000,nperseg=2048,noverlap=1536);keep=(f>=55)&(f<4000);p=np.round(69+12*np.log2(f[keep]/440)).astype(int)%12
-            out=np.array([(abs(z[keep][p==i])**2).sum(0) for i in range(12)]);return out
-           A,B=chroma(read(n+'-pred-chip')),chroma(read(n+'-ref-chip'));sim=(A*B).sum(0)/(np.linalg.norm(A,axis=0)*np.linalg.norm(B,axis=0)+E);active=np.linalg.norm(B,axis=0)>np.max(np.linalg.norm(B,axis=0))*.01
-           print('CHIP',n,round(float(np.mean(sim[active])),3),flush=True)
-           print('GLOBAL',json.dumps(global_rows[-1]),flush=True)
-          for r in rows:print('SOURCE_RESULT',json.dumps(r))
-          for r in clean_rows:print('CLEAN',json.dumps(r))
-          for family in ['pitched','drums']:
-           a=[r for r in rows if r['drum']==(family=='drums')]
-           print('SUMMARY',family,len(a),json.dumps({k:round(float(np.median([r[k] for r in a])),3) for k in ['group','subset']}))
-          for k in ['raw','dedup','strict']:
-           a=np.sum([r[k] for r in global_rows],axis=0);print('NOTE_SUMMARY',k,a.tolist(),f1(a))
+           n=c['name'];x=np.fromfile(n+'.f32','float32').astype(float);S=np.vstack([np.load(n+'-drums.npy'),np.load(n+'-stems.npy')]).astype(float)
+           for w in [1,2,4]:
+            p=n+'-w'+str(w);m=json.load(open(p+'.json'));F=np.array([np.fromfile(p+'-f'+str(k)+'.f32','float32') for k in range(16)],dtype=float);G=np.array([F[g].sum(0) for g in m['groups']])
+            v={'song':n,'weight':w,'groups':len(G),'ms':m['ms'],'fit':[a[1] for a in m['fit']],'mismatch':m['global'],'sources':{}}
+            for name,z in zip(['drums','bass','other','vocals'],S):
+             if np.sqrt(np.mean(z*z))<1e-5:continue
+             base=sis(x,z);g=max(G,key=lambda y:sis(y,z));u=union(F,z);a=np.linalg.lstsq(S.T,g,rcond=None)[0];j=['drums','bass','other','vocals'].index(name)
+             v['sources'][name]=[float(sis(g,z)-base),float(sis(u,z)-base),float(a[j])]
+            rows.append(v);print('CASE',json.dumps(v),flush=True)
+          for w in [1,2,4]:
+           a=[r for r in rows if r['weight']==w];print('SUMMARY',w,json.dumps({'groups':float(np.median([r['groups'] for r in a])),'ms':float(np.median([r['ms'] for r in a])),'fit':np.median([r['fit'] for r in a],axis=0).tolist(),'sources':{k:np.median([r['sources'][k] for r in a if k in r['sources']],axis=0).tolist() for k in ['drums','bass','other','vocals']}}),flush=True)
+           if w!=1:
+            baseline={r['song']:r for r in rows if r['weight']==1}
+            print('PAIRED',w,json.dumps({k:{'medianDelta':float(np.median([r['sources'][k][0]-baseline[r['song']]['sources'][k][0] for r in a if k in r['sources']])), 'worseBy1dB':int(sum(r['sources'][k][0]<baseline[r['song']]['sources'][k][0]-1 for r in a if k in r['sources']))} for k in ['drums','bass','other','vocals']}),flush=True)
+          
           PY
           python -u audit.py
