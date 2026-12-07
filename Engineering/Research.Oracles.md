@@ -138,4 +138,38 @@ Additional primary resources:
 - [SALAMI](https://ddmal.ca/research/salami/annotation/), section annotations and partial audio retrieval from Internet Archive; label same-section relation as structural, not proof of an identical melodic motif. [MSAF data](https://github.com/urinieto/msaf-data) and [framework](https://github.com/urinieto/msaf) supply comparison baselines.
 - [URMP](https://labsites.rochester.edu/air/projects/URMP.html), individual instrument performances plus MIDI scores and annotated ensemble music. Score timing is not automatically identical to recorded onset timing; use supplied performance annotations where applicable.
 
-Current cross-source audit: [run 47764925418](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47764925418), commit a6ff5eb8ae29c0175271e013d1e79ef39ad639ca. Same 12 MUSDB excerpts and six MDB songs with full/short paired variants. Exhaustively evaluate nonempty subsets of 16 factors via cached Gram matrices and reference dot products, not 65,535 waveform renders. Compare current best group, greedy within-group subset, unrestricted greedy and exact oracle subset for each reference source. These are independent per-source upper bounds, allowing overlapping factor assignments; not an attainable joint partition. Test current exposure example against loudest rendered-group excerpt and a sparsely sampled oracle using local joint reference projection. Test conditional drum refinement from the existing MUSDB-trained dynamic classifier restricted to oracle best group, falling back if no factors pass. This is exploratory reuse of the previous corpus, not a new independent validation. No results until verified from completed workflow.
+Current cross-source audit: [run 47764925418](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47764925418), commit a6ff5eb8ae29c0175271e013d1e79ef39ad639ca. Same 12 MUSDB excerpts and six MDB songs with full/short paired variants. Exhaustively evaluate nonempty subsets of 16 factors via cached Gram matrices and reference dot products, not 65,535 waveform renders. Compare current best group, greedy within-group subset, unrestricted greedy and exact oracle subset for each reference source. These are independent per-source upper bounds, allowing overlapping factor assignments; not an attainable joint partition. Test current exposure example against loudest rendered-group excerpt and a sparsely sampled oracle using local joint reference projection. Test conditional drum refinement from the existing MUSDB-trained dynamic classifier restricted to oracle best group, falling back if no factors pass. This is exploratory reuse of the previous corpus, not a new independent validation. Completed; results below.
+
+
+## Completed all-source audit and contextual refinement
+
+[Successful run 47764925418](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47764925418), commit a6ff5eb8ae29c0175271e013d1e79ef39ad639ca. Reuse previous 12 MUSDB excerpts and six MDB songs (full and opening excerpt); no additional independent songs. Enumerated all 65,535 nonempty binary subsets using factor Gram matrices and source dot products. Exact means exact over unweighted subset sums of these factors, not exact separation. Each source may independently reuse factors; results do not establish a mutually exclusive assignment.
+
+| Corpus / source | Best group | Within-group greedy | All-factor greedy | Exact subset |
+|---|---:|---:|---:|---:|
+| MUSDB bass (12) | .256 | .518 | 2.878 | 2.878 |
+| MUSDB drums (12) | 5.289 | 5.455 | 6.645 | 6.645 |
+| MUSDB other composite (12) | -1.379 | -1.379 | 2.135 | 2.135 |
+| MUSDB vocals (12) | .583 | .583 | 4.341 | 4.341 |
+| MDB full piano (6) | -.950 | .691 | 4.216 | 4.216 |
+| MDB full drums (6) | 2.328 | 8.652 | 8.717 | 8.717 |
+| MDB full other individual sources (16) | 2.665 | 3.744 | 6.438 | 6.438 |
+| MDB short piano (6) | .062 | .968 | 5.799 | 5.799 |
+| MDB short drums (6) | 1.768 | 13.831 | 13.837 | 13.837 |
+| MDB short other individual sources (16) | 3.222 | 4.118 | 6.679 | 6.679 |
+
+All numbers median SI-SDR improvement in dB over the input mixture. Greedy and exact have identical reported medians; individual equality is not established by aggregate logs. No demonstrated aggregate benefit of exhaustive search over greedy selection. Piano and vocal information is distributed across displayed groups; refinement must support recombination, not solely removal of constituents from one group.
+
+Exposure selection: define target as source with highest jointly projected power in whole rendered group; estimate local target fraction of projected source powers in .975s waveform windows. Current first example (model contrast), rendered waveform loudest window, and sampled oracle (roughly 24 or more samples of windows at least .25 of max rendered-group mean-square). This is not exact physical purity: unmodeled residual omitted; local collinearity can bias projection; oracle window grid may not include production choice, and eligibility uses a different energy proxy from production. No guarantee oracle is an upper bound on every actual selection.
+
+| Corpus | Groups | Current example median projected target share | Loudest | Sampled oracle |
+|---|---:|---:|---:|---:|
+| MUSDB | 114 | .583 | .583 | .785 |
+| MDB full | 45 | .508 | .455 | .971 |
+| MDB short | 45 | .785 | .810 | .901 |
+
+Exposure heuristic not consistently superior to loudest; headroom remains, especially in full pieces. Do not conflate this measure with classifier naming accuracy. A future candidate should identify source consistency across time rather than optimize the same modeled contrast again.
+
+Conditional percussion suggestion: dynamic logistic classifier trained only on MUSDB, .5 threshold restricted to members of oracle best initial drum group; if no factors accepted, keep original group. Full MDB median baseline 2.328, suggested 4.622, within-group oracle 8.652 dB; 2 songs improve (Bebop +5.111 and Funk +5.434), 4 unchanged. Opening excerpts median baseline 1.768, suggested 5.418, oracle 13.831; three improve, two unchanged, one worsens (SwingJazz -.720 -> -5.521). These are medians of method outcomes, not median paired improvement. This supports optional, auditionable suggestions, not destructive automatic refinement. Assumes correct initial group, and evaluation corpus has already been inspected in earlier research. No production changes.
+
+Related additional references: [Medley-solos-DB](https://zenodo.org/records/3464194) for eight labelled instrument families and song-separated examples; [JKU Patterns Development Database / MIREX](https://music-ir.org/mirex/wiki/2017%3ADiscovery_of_Repeated_Themes_%26_Sections) for repeated musical patterns in audio and symbolic representations. The latter is a more specific motif-discovery oracle than human section annotations alone. URMP offers a single downloadable exemplar as a cheaper first canary than the full 12.5GB corpus. These were researched but not executed.
