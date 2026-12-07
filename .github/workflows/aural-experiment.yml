@@ -218,5 +218,39 @@ jobs:
             z=[x for x in facrows if x['case'].endswith(cond)];print('FACTOR_CONDITION',gate,cond,len(z),np.round(np.mean([x['errs'] for x in z],axis=0),3).tolist(),flush=True)
            print('FACTOR_REAL',gate,json.dumps(realrows),flush=True)
           
+          # Real mask outputs, note timing oracle to isolate exemplar selection.
+          def spectral_overlap(x,y):
+           if len(x)<32:return 0.
+           a=abs(np.fft.rfft(x*np.hanning(len(x))))**2;b=abs(np.fft.rfft(y*np.hanning(len(y))))**2
+           return float(np.dot(a,b)/(np.linalg.norm(a)*np.linalg.norm(b)+E))
+          results=[]
+          for c in cases:
+           if c['kind']!='known':continue
+           name=c['name'];model=json.load(open(name+'-model.json'));tracks=[t for t in model['tracks'] if t['id']!=-1];ys=[np.fromfile(name+'-layer'+str(t['id'])+'.f32',dtype='float32').astype(float) for t in tracks];stems=np.load(name+'-stems.npy').astype(float);mix=stems.sum(0)
+           for j,truth in enumerate(c['truth']):
+            k=int(np.argmax([score(y,stems[j]) for y in ys]));y=ys[k];other=mix-y;target=stems[j]
+            for n in sorted(set(e['midi'] for e in truth['events'])):
+             train=[e for e in truth['events'] if e['midi']!=n];test=[e for e in truth['events'] if e['midi']==n]
+             blocks=[]
+             for pitch in sorted(set(e['midi'] for e in train)):
+              block=[]
+              for e in train:
+               if e['midi']!=pitch:continue
+               a=cut(y,e);b=cut(other,e);z=cut(target,e);p=profile(a,pitch)
+               if p is None:continue
+               block.append(dict(p=p,ratio=float(np.linalg.norm(b)/(np.linalg.norm(a)+E)),overlap=spectral_overlap(a,b),oracle=-score(a,z)))
+              if block:blocks.append(block)
+             if len(blocks)<2:continue
+             for key in ['all','ratio','overlap','oracle']:
+              chosen=[q['p'] for b in blocks for q in b] if key=='all' else [min(b,key=lambda q:q[key])['p'] for b in blocks]
+              m=fit(chosen)
+              for e in test:
+               z=cut(target,e);err=distance(render(m,n,len(z),'conditional'),z);base=distance(render(m,n,len(z),'preset'),z)
+               results.append(dict(case=name,program=truth['program'],key=key,spec=err[0],env=err[1],base=base[0]))
+          for cond in ['balanced','quiet-overlap','all']:
+           for key in ['all','ratio','overlap','oracle']:
+            z=[r for r in results if r['key']==key and (cond=='all' or r['case'].endswith(cond))]
+            print('MASK_EXPOSURE',cond,key,len(z),np.round(np.mean([[r['spec'],r['env'],r['base']] for r in z],axis=0),3).tolist(),flush=True)
+          
           PY
           python -u audit.py
