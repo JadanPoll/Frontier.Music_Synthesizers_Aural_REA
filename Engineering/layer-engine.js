@@ -243,8 +243,8 @@ function factorDiagnostics(W,fp,groups,merges,hop,len){
  return {schema:'aural.factor-decisions.v1',factorActivityStep:step,activityDefinition:'max activation per bin normalized to each factor peak; not acoustic dB',featureOrder:[...Array.from({length:12},(_,i)=>'harmonic'+(i+1)),'0.5*duty','0.5*variation','0.5*onsetP90','0.5*releaseP90','0.5*(1-periodicity)'],peakDefinition:'FFT bin Hz, magnitude relative to factor maximum',pairColumns:['factorA','factorB','shapeDistance','registerPenalty','distance'],threshold:.1000001,factors,pairs,merges:merges.map(m=>({...m,distance:rnd(m.distance)}))};
 }
 
-function buildGroups(W,H,T,hop,len){
- const merges=[],fp=Array.from({length:K},(_,k)=>fingerprint(W,H,T,k,hop)),groups=completeLink(fp,merges),step=Math.max(.25,Math.ceil((len/SR)/1200*4)/4),n=Math.ceil(len/SR/step),items=[];
+function buildGroups(W,H,T,hop,len,partition=null){
+ const merges=[],fp=Array.from({length:K},(_,k)=>fingerprint(W,H,T,k,hop)),groups=partition||completeLink(fp,merges),step=Math.max(.25,Math.ceil((len/SR)/1200*4)/4),n=Math.ceil(len/SR/step),items=[];
  for(let members of groups){
   let a=new Float64Array(T),energy=0,root=0,cent=0,weight=0;
   for(let k of members){let sum=0;for(let t=0;t<T;t++){a[t]+=fp[k].a[t];sum+=fp[k].a[t];}root+=fp[k].root*sum;cent+=fp[k].cent*sum;weight+=sum;}
@@ -374,9 +374,34 @@ function discover(x){
  exposureWindows(W,H,T,hop,groups,x.length);
  layerLevels(V,W,H,T,hop,groups);
  // Reuse the existing spectrogram once; retain only compact chroma and attack cues.
- state={x,W,H,T,hop,groups,broad,nav:navigationProfile(V,T,hop)};progress('Grouping timbres',100);
- postMessage({kind:'ready',groups,relations,diagnostics,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
+ const meta={frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR,view:'groups'};
+ state={x,W,H,T,hop,groups,broad,nav:navigationProfile(V,T,hop),views:{groups:{groups,relations,diagnostics,meta}},view:'groups',scale};progress('Grouping timbres',100);
+ postMessage({kind:'ready',groups,relations,diagnostics,meta});
 }
+
+// A second partition of the SAME learned dictionary. No fitting or projection.
+// Build lazily, keep only compact group summaries, and retain the original view.
+function groupView(mode){
+ if(!state)throw Error('Layer analysis is not ready.');
+ if(!['groups','factors'].includes(mode))throw Error('Unknown layer view.');
+ if(exportJob)throw Error('Finish the current WAV export before changing views.');
+ const st=state;
+ if(!st.views[mode]){
+  const {x,W,H,T,hop,scale}=st,start=Date.now();
+  const partition=Array.from({length:K},(_,k)=>[k]),{groups,relations,diagnostics}=buildGroups(W,H,T,hop,x.length,partition),base=st.views.groups;
+  for(const g of groups){g.factor=g.members[0];g.parent=base.groups.find(q=>q.members.includes(g.factor)).id;}
+  const V=new Float32Array(F*T);
+  for(let t=0;t<T;t++){spectrum(x,t*hop);for(let f=1;f<F;f++)V[f*T+t]=Math.fround(Math.hypot(re[f],im[f])/N)*scale;}
+  exposureWindows(W,H,T,hop,groups,x.length);layerLevels(V,W,H,T,hop,groups);
+  diagnostics.modelFit=base.diagnostics.modelFit;
+  diagnostics.engineConfig={...base.diagnostics.engineConfig,activePartition:'singleton factors; original complete-link grouping unchanged'};
+  diagnostics.originalGroups=base.groups.map(g=>({id:g.id,members:g.members}));
+  diagnostics.originalMerges=base.diagnostics.merges;
+  st.views[mode]={groups,relations,diagnostics,meta:{...base.meta,view:mode,relationPairs:relations.length,viewBuildMs:Date.now()-start}};
+ }
+ const v=st.views[mode];st.groups=v.groups;st.view=mode;return v;
+}
+
 function render(id,from,duration,other=false){
  if(!state)throw Error('Layer analysis is not ready.');
  const {x,W,H,T,hop,groups}=state,ids=Array.isArray(id)?id:[id],chosen=groups.filter(q=>ids.includes(q.id));if(!chosen.length)throw Error('Unknown layer.');
@@ -656,15 +681,15 @@ let exportJob=null;
 function exportLayer(m){
  if(!state)throw Error('Layer analysis is not ready.');
  if(exportJob)throw Error('Another layer export is in progress.');
- const source=state,job={request:m.request,id:m.id,offset:0,pcm:new Float32Array(source.x.length)};
- if(!source.groups.some(g=>g.id===m.id))throw Error('Unknown layer.');
+ const source=state,ids=Array.isArray(m.ids)?m.ids:[m.id],job={request:m.request,id:m.id,ids,offset:0,pcm:new Float32Array(source.x.length)};
+ if(!ids.length||ids.some(id=>!source.groups.some(g=>g.id===id)))throw Error('Unknown layer.');
  exportJob=job;
  function step(){
   if(exportJob!==job)return;
   try{
    if(state!==source)throw Error('Recording changed during export.');
    const n=Math.min(SR*8,job.pcm.length-job.offset),from=(job.offset+.000001)/SR;
-   const clip=render(job.id,from,n/SR);
+   const clip=render(job.ids,from,n/SR);
    if(clip.length<n)throw Error('Incomplete export segment');
    job.pcm.set(clip.subarray(0,n),job.offset);job.offset+=n;
    if(job.offset<job.pcm.length){postMessage({kind:'layerExportProgress',request:job.request,pct:Math.floor(job.offset/job.pcm.length*100)});setTimeout(step,0);}
@@ -678,6 +703,7 @@ onmessage=e=>{
  const m=e.data;
  try{
   if(m.kind==='analyze'){exportJob=null;state=null;discover(m.samples);}
+  else if(m.kind==='groupView'){postMessage({kind:'groupView',request:m.request,mode:m.mode,...groupView(m.mode)});}
   else if(m.kind==='layerExport'){exportLayer(m);}
   else if(m.kind==='preview'){
    const samples=render(m.ids||m.id,m.start,m.duration,m.other),offset=clamp(Math.floor(m.start*SR),0,state.x.length-1);let energy=0,mixEnergy=0,peak=0;
