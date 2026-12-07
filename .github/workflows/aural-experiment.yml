@@ -78,29 +78,81 @@ jobs:
           def result(y,target):
               p=classify(y);rank=sorted(p,key=p.get,reverse=True)
               return dict(top=rank[0],hit=int(rank[0]==target),top3=int(target in rank[:3]),score=p[target],margin=p[target]-max(v for k,v in p.items() if k!=target))
+          # Evaluate the current exposed-window contract at its own boundary.
+          # Observed extracted layer contains known residual leakage; complementary
+          # audio is available to estimate exposure. No oracle labels enter selection.
+          def sample_scores(x):
+              a=np.pad(x,(0,max(0,L-len(x))))[:L].astype(np.float32)
+              amp=rms(a);a*=min(12,.2/max(amp,1e-8),.95/max(np.max(np.abs(a)),1e-8))
+              model.set_tensor(inp['index'],a.reshape(inp['shape']));model.invoke()
+              return model.get_tensor(out['index']).reshape(-1,521).max(0)
+          def family(v):return {f:float(max(v[i] for i in ids)) for f,ids in families.items()}
+          def select(y,other):
+              # Same exposure objective as production, but using observed approximate
+              # source energies instead of estimated W,H energy; no decomposition rerun.
+              starts=np.arange(0,N-L+1,2048)
+              es=np.array([np.sum(y[t:t+L]**2) for t in starts]);os=np.array([np.sum(other[t:t+L]**2) for t in starts])
+              exposure=es/(es+os+1e-12);eligible=np.where(es>=.25*max(es))[0]
+              order=sorted(eligible,key=lambda j:(-exposure[j],-es[j]))
+              def diverse(order,k=3):
+                  out=[]
+                  for j in order:
+                      if all(abs(starts[j]-starts[p])>=sr*1.5 for p in out):out.append(j)
+                      if len(out)>=k:break
+                  return out
+              current=diverse(order)
+              # Match temporal positive spectral flux, rather than total energy alone.
+              f,t,z=sig.stft(y,sr,nperseg=512,noverlap=384)
+              flux=np.maximum(0,np.diff(np.abs(z),axis=1,prepend=0)).sum(0)
+              attack=[]
+              for j in range(len(starts)):
+                  mask=(t>=starts[j]/sr+.04)&(t<=starts[j]/sr+.75)
+                  attack.append(float(np.max(flux[mask],initial=0)))
+              attack=np.asarray(attack);best_exposure=max(exposure[eligible])
+              attack_eligible=[j for j in eligible if exposure[j]>=max(.08,.65*best_exposure)]
+              if not attack_eligible:return starts,current,current
+              # Keep strongest exposed excerpt, replace only one redundant excerpt.
+              a=max(attack_eligible,key=lambda j:attack[j]*np.sqrt(exposure[j]))
+              if a in current:return starts,current,current
+              proposal=[a]+[j for j in current if abs(starts[j]-starts[a])>=sr*.35]
+              for j in order:
+                  if len(proposal)>=len(current):break
+                  if j not in proposal and all(abs(starts[j]-starts[p])>=sr*.35 for p in proposal):proposal.append(j)
+              return starts,current,proposal[:len(current)]
+          def eval_p(v,target):
+              # Aggregate top two scores, like production, and retain family rank.
+              vals=np.sort(np.stack(v),axis=0)
+              a=np.mean(vals[-min(2,len(vals)):],axis=0);p=family(a);order=sorted(p,key=p.get,reverse=True)
+              best=order[0];margin=p[best]-p[order[1]]
+              return dict(hit=int(best==target),top=best,score=p[target],strong=int(p[best]>=.28 and margin>=.06),margin=margin)
           rows=[];t0=time.perf_counter()
           for idx,(name,prog,base,target) in enumerate(programs):
               for style in [0,1]:
                   y,starts=phrase(prog,base,style)
-                  other,_,obase,otarget=programs[(idx+5)%len(programs)]
-                  op=programs[(idx+5)%len(programs)][1]
-                  z,_=phrase(op,obase,1-style)
-                  if otarget==target:
-                      op=73 if target!='winds' else 0; z,_=phrase(op,67,1-style)
-                  # Natural interventions; paired baseline at same RMS where relevant.
-                  low,_=phrase(prog,base-12,style);high,_=phrase(prog,base+12,style)
-                  mix=norm(y+z*.50);quiet=y*.15
-                  tests={'control':y,'quiet_raw':quiet,'quiet_normalized':norm(quiet),'register_down':low,'register_up':high,'soft_attack':attack(y,starts),'lowpass':eq(y,'lowpass'),'highpass':eq(y,'highpass'),'peak_emphasis':eq(y,'peak'),'leakage':mix,'leakage_peak':eq(mix,'peak')}
-                  for k,a in tests.items():rows.append(dict(program=name,style=style,target=target,condition=k,**result(a,target)))
-              print('PROGRESS',name,round(time.perf_counter()-t0,2),flush=True)
-          base={(r['program'],r['style']):r for r in rows if r['condition']=='control'}
-          for k in dict.fromkeys(r['condition'] for r in rows):
-              a=[r for r in rows if r['condition']==k];b=[base[r['program'],r['style']] for r in a]
-              print('AUDIT',k,json.dumps({'n':len(a),'top1':sum(r['hit'] for r in a),'top3':sum(r['top3'] for r in a),'mean_score':round(float(np.mean([r['score'] for r in a])),3),'mean_margin':round(float(np.mean([r['margin'] for r in a])),3),'lost':sum(q['hit'] and not r['hit'] for r,q in zip(a,b)),'gained':sum(r['hit'] and not q['hit'] for r,q in zip(a,b)),'flips':sum(r['top']!=q['top'] for r,q in zip(a,b))}),flush=True)
-          for name,_,_,target in programs:
-              a=[r for r in rows if r['program']==name]
-              print('PROGRAM',name,target,json.dumps({k:[r['top']+':'+str(round(r['score'],3)) for r in a if r['condition']==k] for k in dict.fromkeys(r['condition'] for r in a)}),flush=True)
-          print('TOTAL_INFERENCE_SECONDS',round(time.perf_counter()-t0,2),flush=True)
+                  op=programs[(idx+5)%len(programs)][1];z,_=phrase(op,programs[(idx+5)%len(programs)][2],1-style)
+                  if programs[(idx+5)%len(programs)][3]==target:z,_=phrase(73 if target!='winds' else 0,67,1-style)
+                  # Three types of realistic extraction error: background overlap,
+                  # attack leakage and sustain leakage.
+                  for kind in ['clean','overlap','attack_leak','sustain_leak']:
+                      gate=np.ones(N)
+                      if kind in ['attack_leak','sustain_leak']:
+                          gate=np.zeros(N)
+                          for t in starts:
+                              i=int(t*sr);j=min(N,i+int(.14*sr));gate[i:j]=1
+                          if kind=='sustain_leak':gate=1-gate
+                          gate=sig.sosfilt(sig.butter(1,45,fs=sr,output='sos'),gate)
+                      leakage=0 if kind=='clean' else .5
+                      obs=y+leakage*z*gate;other=(1-leakage*gate)*z if kind!='clean' else np.zeros(N)
+                      ts,old,new=select(obs,other)
+                      all_ids=set(old)|set(new);pred={j:sample_scores(obs[ts[j]:ts[j]+L]) for j in all_ids}
+                      a=eval_p([pred[j] for j in old],target);b=eval_p([pred[j] for j in new],target)
+                      rows.append({'program':name,'style':style,'kind':kind,'changed':old!=new,'old':a,'new':b})
+          for kind in ['clean','overlap','attack_leak','sustain_leak','all']:
+              a=[r for r in rows if kind=='all' or r['kind']==kind]
+              print('EXCERPT',kind,json.dumps({'n':len(a),'changed':sum(r['changed'] for r in a),'old_hit':sum(r['old']['hit'] for r in a),'new_hit':sum(r['new']['hit'] for r in a),'gained':sum(not r['old']['hit'] and r['new']['hit'] for r in a),'lost':sum(r['old']['hit'] and not r['new']['hit'] for r in a),'old_strong_correct':sum(r['old']['hit'] and r['old']['strong'] for r in a),'new_strong_correct':sum(r['new']['hit'] and r['new']['strong'] for r in a),'old_strong_wrong':sum(not r['old']['hit'] and r['old']['strong'] for r in a),'new_strong_wrong':sum(not r['new']['hit'] and r['new']['strong'] for r in a),'old_score':round(float(np.mean([r['old']['score'] for r in a])),3),'new_score':round(float(np.mean([r['new']['score'] for r in a])),3)}),flush=True)
+          for r in rows:
+              if r['old']['hit']!=r['new']['hit']:print('FLIP',json.dumps(r),flush=True)
+          print('TOTAL_SECONDS',round(time.perf_counter()-t0,2),flush=True)
           
           PY
           python -u probe.py
