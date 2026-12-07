@@ -1,4 +1,4 @@
-name: Frequency weighted KL canary
+name: Harmonic percussive residual oracle
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -19,9 +19,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - name: Reuse real oracle and compare three weights
+      - name: Compare HPR components and drum-free controls
         run: |
-          python -m pip install -q 'numpy<2' imageio-ffmpeg
+          python -m pip install -q 'numpy<2' scipy imageio-ffmpeg
           mkdir -p "$RUNNER_TEMP/bin"
           ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
           export PATH="$RUNNER_TEMP/bin:$PATH"
@@ -50,60 +50,36 @@ jobs:
            json.dump(cases,open('cases.json','w'))
           PY
           python -u real.py
-          cat > engine.cjs <<'JS'
-          const fs=require('fs'),source=fs.readFileSync('Engineering/layer-engine.js','utf8');
-          const needle='const W=fit(small,L),H=project(V,W,T),{groups,relations,diagnostics}=buildGroups(W,H,T,hop,x.length);';
-          if(!source.includes(needle))throw Error('engine anchor changed');
-          function worker(weight){
-           const patch='const weight=f=>f*SR/N>=2000?'+weight+':1; const weighted=V.slice(); for(let f=0;f<F;f++){const w=weight(f);if(w!==1){for(let t=0;t<T;t++)weighted[f*T+t]*=w;for(let t=0;t<L;t++)small[f*L+t]*=w;}} const W=fit(small,L),H=project(weighted,W,T);for(let f=0;f<F;f++)for(let k=0;k<K;k++)W[f*K+k]/=weight(f);normalize(W,H,T);const {groups,relations,diagnostics}=buildGroups(W,H,T,hop,x.length);';
-           // Baseline is unmodified. Candidate rescales before learning then restores original units.
-           const code=weight===1?source:source.replace(needle,patch);
-           let ready;const f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,render,getState:()=>state};')(m=>{if(m.kind==='ready')ready=m;});
-           return {f,getReady:()=>ready};
-          }
-          for(const c of JSON.parse(fs.readFileSync('cases.json'))){
-           const b=fs.readFileSync(c.name+'.f32'),x=new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength));
-           for(const weight of [1,2,4]){
-            const {f,getReady}=worker(weight),start=Date.now();f.discover(x);const ms=Date.now()-start,st=f.getState(),groups=st.groups,ready=getReady(),prefix=c.name+'-w'+weight;
-            for(let k=0;k<16;k++){st.groups=[{id:k,members:[k]}];const y=f.render(k,0,x.length/16000);fs.writeFileSync(prefix+'-f'+k+'.f32',Buffer.from(y.buffer));}
-            st.groups=groups;fs.writeFileSync(prefix+'.json',JSON.stringify({ms,groups:groups.map(g=>g.members),fit:ready.diagnostics.modelFit.totals,global:ready.meta.magnitudeMismatch}));
-            console.log('ENGINE',prefix,ms,groups.length,JSON.stringify(ready.diagnostics.modelFit.totals));
-           }
-          }
-          JS
-          node engine.cjs
-          cat > audit.py <<'PY'
+          cat > hpr.py <<'PY'
           import json,numpy as np
-          E=1e-12
+          from scipy.signal import stft,istft
+          from scipy.ndimage import median_filter
+          E=1e-12; sr=16000
           def sis(y,z):
            p=(y@z)**2/(z@z+E);return 10*np.log10((p+E)/max(E,y@y-p))
-          def union(F,z):
-           C=F@F.T;v=F@z;zz=z@z;chosen=[];best=-1
-           while len(chosen)<len(F):
-            opt=[]
-            for i in range(len(F)):
-             if i in chosen:continue
-             ix=chosen+[i];q=v[ix].sum()**2/(C[np.ix_(ix,ix)].sum()+E)/max(E,zz);opt.append((q,i))
-            q,i=max(opt)
-            if q<=best+1e-9:break
-            chosen.append(i);best=q
-           return F[chosen].sum(0)
+          def db(x):return 10*np.log10(max(E,x))
+          def split(x,margin):
+           f,t,Z=stft(x,sr,nperseg=1024,noverlap=864)
+           A=abs(Z);h=median_filter(A,size=(1,31));p=median_filter(A,size=(17,1))
+           mh=h*h/(h*h+(margin*p)**2+E);mp=p*p/(p*p+(margin*h)**2+E);mr=np.maximum(0,1-mh-mp)
+           def render(m):return istft(Z*m,sr,nperseg=1024,noverlap=864)[1][:len(x)]
+           return [render(m) for m in [mh,mp,mr]]
           rows=[]
           for c in json.load(open('cases.json')):
-           n=c['name'];x=np.fromfile(n+'.f32','float32').astype(float);S=np.vstack([np.load(n+'-drums.npy'),np.load(n+'-stems.npy')]).astype(float)
-           for w in [1,2,4]:
-            p=n+'-w'+str(w);m=json.load(open(p+'.json'));F=np.array([np.fromfile(p+'-f'+str(k)+'.f32','float32') for k in range(16)],dtype=float);G=np.array([F[g].sum(0) for g in m['groups']])
-            v={'song':n,'weight':w,'groups':len(G),'ms':m['ms'],'fit':[a[1] for a in m['fit']],'mismatch':m['global'],'sources':{}}
-            for name,z in zip(['drums','bass','other','vocals'],S):
-             if np.sqrt(np.mean(z*z))<1e-5:continue
-             base=sis(x,z);g=max(G,key=lambda y:sis(y,z));u=union(F,z);a=np.linalg.lstsq(S.T,g,rcond=None)[0];j=['drums','bass','other','vocals'].index(name)
-             v['sources'][name]=[float(sis(g,z)-base),float(sis(u,z)-base),float(a[j])]
-            rows.append(v);print('CASE',json.dumps(v),flush=True)
-          for w in [1,2,4]:
-           a=[r for r in rows if r['weight']==w];print('SUMMARY',w,json.dumps({'groups':float(np.median([r['groups'] for r in a])),'ms':float(np.median([r['ms'] for r in a])),'fit':np.median([r['fit'] for r in a],axis=0).tolist(),'sources':{k:np.median([r['sources'][k] for r in a if k in r['sources']],axis=0).tolist() for k in ['drums','bass','other','vocals']}}),flush=True)
-           if w!=1:
-            baseline={r['song']:r for r in rows if r['weight']==1}
-            print('PAIRED',w,json.dumps({k:{'medianDelta':float(np.median([r['sources'][k][0]-baseline[r['song']]['sources'][k][0] for r in a if k in r['sources']])), 'worseBy1dB':int(sum(r['sources'][k][0]<baseline[r['song']]['sources'][k][0]-1 for r in a if k in r['sources']))} for k in ['drums','bass','other','vocals']}),flush=True)
+           n=c['name'];D=np.load(n+'-drums.npy').astype(float);O=np.load(n+'-stems.npy').astype(float);S=np.vstack([D,O]);x=S.sum(0);pitched=O.sum(0)
+           for beta in [1,2,3]:
+            H,P,R=split(x,beta);_,neg,_=split(pitched,beta)
+            rec={'case':n,'margin':beta,'reconstruction':float(np.linalg.norm(H+P+R-x)/(np.linalg.norm(x)+E)),'drumFreeOutputDb':db((neg@neg)/(pitched@pitched+E)),'methods':{}}
+            for label,y in [('P',P),('P+R',P+R),('H',H)]:
+             a=np.linalg.lstsq(S.T,y,rcond=None)[0];e=a*a*np.sum(S*S,axis=1)
+             rec['methods'][label]=[float(sis(y,D)-sis(x,D)),float(a[0]),db((e[0]+E)/(sum(e[1:])+E)),float(sis(y,pitched)-sis(x,pitched))]
+            rows.append(rec)
+          for beta in [1,2,3]:
+           a=[r for r in rows if r['margin']==beta]
+           print('SUMMARY',beta,json.dumps({'reconstructionMax':max(r['reconstruction'] for r in a),'drumFreeOutputDb':float(np.median([r['drumFreeOutputDb'] for r in a])),'methods':{k:np.median([r['methods'][k] for r in a],axis=0).tolist() for k in ['P','P+R','H']}}),flush=True)
+          for beta in [2,3]:
+           a=[r for r in rows if r['margin']==beta];b=[r for r in rows if r['margin']==1];print('PAIRED',beta,json.dumps({k:np.median([r['methods'][k][0]-q['methods'][k][0] for r,q in zip(a,b)]).item() for k in ['P','P+R']}),flush=True)
+          for r in rows:print('CASE',json.dumps(r),flush=True)
           
           PY
-          python -u audit.py
+          python -u hpr.py
