@@ -21,4 +21,37 @@ Three complementary evaluation regimes:
 
 Compare baseline grouped masks, individual masks, oracle subsets, blind predictions and a simple established baseline. More groups are not automatically better: finer granularity raises the cost of human navigation and can fragment one instrument. Prefer an automatic change only when its gains persist without hiding weak sources or destroying coherent instruments. Use finer-grained oracles to distinguish actual piano leakage from bass/vocal leakage. Keep expensive datasets and licensed audio outside the repository; fetch upstream for research, respect research/noncommercial terms (MDB Drums CC BY-NC-SA 4.0; MedleyDB noncommercial; check each corpus). Keep experiments on the research branch, not mandatory viewer dependencies.
 
-Current workflow: [real-factor audit](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47762747614). First submission failed YAML parsing due to an unquoted colon in the workflow title; corrected in f0654da0efea15021cebb3a730db15ec91cd127a. No result claim until the job completes.
+Current workflow: [real-factor audit](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47762747614). First submission failed YAML parsing due to an unquoted colon in the workflow title; corrected in f0654da0efea15021cebb3a730db15ec91cd127a. The corrected job completed successfully; results follow.
+
+
+## First completed benchmark: real recordings challenge grouping hypothesis
+
+[Successful workflow 47762747614](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47762747614), experiment commit f0654da0efea15021cebb3a730db15ec91cd127a; engine pinned 9fde229905c295215d06274a44d267db68c752e8. Archive MD5 verified. All twelve test excerpts decoded to 108855 samples each (~6.803s). Decoded original mixture differs from sum of references by 1.34–5.59% relative L2 norm, so use the summed reference mix. Twelve controlled cases (ten drum-positive, two drum-free) reproduce prior experiment G. Real tracks, systematic evenly spaced indices of sorted test files: AM Contra - Heart Peripheral; BKS - Bulldozer; Buitraker - Revo X; Forkupines - Semantics; James Elder & Mark M Thompson - The English Actor; M.E.R.C. Music - Knockout; Nerve 9 - Pray For The Rain; Sambasevam Shanmugam - Kaathaadi; Signe Jakobsen - What Have You Done To Me; The Easton Ellises (Baumi) - SDRNR; The Sunshine Garcia Band - For I Am The Moon; Zeno - Signs.
+
+Actual worker factor discovery, singleton waveform renders, grouping ablations with same masks. Current complete-link threshold .10, tighter thresholds .025/.05/.075; alternative .10 plus veto when factors' median post-attack decay differs by >4/8/12 dB. Event profile measured on individual waveform STFT512 hop128, local rises in log smoothed frame energy, median early vs late power (roughly first 0–56ms versus 96–248ms, window centers), early/late spectral cosine and low-band centroid drift. Attack detection and decay are proxies; coincident hits and sustained leakage can confound them. Greedy oracle unions use cached factor/group Gram matrix and reference dot products; oracle results are not automatic separation.
+
+| Grouping | Controlled best / union SI-SDRi dB | Real best / union SI-SDRi dB | Median real groups |
+|---|---:|---:|---:|
+| Current | 5.712 / 7.320 | 5.288 / 5.844 | 9 |
+| .025 | 8.593 / 10.216 | 4.346 / 6.422 | 15 |
+| .05 | 7.986 / 8.602 | 4.753 / 5.876 | 13 |
+| .075 | 7.374 / 8.401 | 5.288 / 5.876 | 10.5 |
+| Decay veto 4dB | 11.316 / 11.830 | 3.968 / 6.411 | 12 |
+| Decay veto 8dB | 11.084 / 11.830 | 4.410 / 5.844 | 10.5 |
+| Decay veto 12dB | 11.084 / 11.830 | 4.388 / 5.844 | 10 |
+| Singleton | 11.316 / 12.318 | 4.346 / 6.644 | 16 |
+
+Critical red-team outcome: stricter grouping and decay veto dramatically improve controlled mixtures, but worsen best real-recording group recovery while increasing count. Greedy oracle unions over singletons still improve real median over original grouped unions by .80dB, much smaller than controlled +5.00dB. Real case heterogeneity: Buitraker improves oracle union 7.222->8.846; Easton Ellises 5.307->7.986; Sunshine Garcia Band 3.203->5.616. Existing grouping preserves useful real percussion components too. No global threshold tightening.
+
+Second diagnostic: factor binary target = >=50% of jointly projected reference-source power attributable to drums (unmodeled residual excluded); factor waveform-energy sample weights. Regularized logistic regression, C=.3 balanced class weights. Static = existing fingerprint (including coarse activity stats) plus root/centroid/periodicity, low/high power and flatness. Dynamic additionally median early-late decay, spectral cosine, low-frequency centroid drift, event rate and median/p90 activation. Two evaluations: train on all controlled cases, test on real; leave one real excerpt/song out, train on other real songs. Compare weighted AUC and waveform recovery from probability-weighted sum and hard .5 gate.
+
+| Training / features | Factor AUC | Soft sum median SI-SDRi | Hard gate median SI-SDRi |
+|---|---:|---:|---:|
+| Controlled / static | .890 | 3.236 | 3.140 |
+| Controlled / dynamic | .925 | 2.978 | 2.118 |
+| Other real songs / static | .949 | 5.967 | 5.556 |
+| Other real songs / dynamic | .966 | 5.840 | 4.912 |
+
+Dynamic features increase factor-ranking AUC but do not improve the downstream waveform. Real training generalizes better than sampled training in this small matrix, but weighted AUC is not an audio-quality objective; factor dominance omits unresolved residue and correlated interference. Short excerpts cannot assess whole-piece grouping or production latency; real heldout is exploratory cross-validation, not an untouched external evaluation. No neural model or automatic group update deployed.
+
+Next: expose constituent audition/refinement selectively for human-identified contamination rather than fragmenting every layer. For a blind refinement hypothesis, learn on real references and test on separate full recordings with named instrument stems (MedleyDB/MoisesDB), measure retained drum energy and rejection of piano specifically. A real reference dataset is a much stronger red-team substrate, not permission for endless parameter search. Keep source audio upstream; research scripts remain on experiment branch.
