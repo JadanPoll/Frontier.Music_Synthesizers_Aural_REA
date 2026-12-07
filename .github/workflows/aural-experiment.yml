@@ -1,4 +1,4 @@
-name: Note excitation versus dependent partial counterfactuals
+name: Multi-partial evidence and Christmas Day raw-factor audit
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -68,6 +68,41 @@ jobs:
            # Baseline: strength of candidate upper pitch versus fundamental.
            ratio=float(np.linalg.norm(b[valid])/max(np.linalg.norm(a[valid]),eps))
            return [ratio,1-np.nan_to_num(corr),novelty,res]
+          def multi_features(y,template,upper_template,n,upper):
+           f,t,z=spec(y);_,_,q=spec(template);_,_,u=spec(upper_template)
+           # Use early spectral envelopes, with actual lower and upper patch exemplars as an explicit oracle.
+           # Fit lower scale from frequencies poorly represented by upper template, not from the colliding bin.
+           Q=np.sqrt(np.mean(q[:,(t>.19)&(t<.45)]**2,axis=1))
+           U=np.sqrt(np.mean(u[:,(t>.19)&(t<.45)]**2,axis=1))
+           Q/=max(np.linalg.norm(Q),eps);U/=max(np.linalg.norm(U),eps)
+           keep=(f>=40)&(f<=6500)
+           Q=Q[keep];U=U[keep];Z=z[keep][:,(t>.13)&(t<1.4)]
+           exclusive=(Q>Q.max()*.025)&(U<Q*.2)
+           if exclusive.sum()<2:exclusive=Q>Q.max()*.15
+           scale=np.maximum(0,(Q[exclusive]@Z[exclusive])/max(np.dot(Q[exclusive],Q[exclusive]),eps))
+           residual=np.maximum(Z-Q[:,None]*scale,0)
+           # Norm of excess projected on the full upper template; account for spectral overlap.
+           support=U>U.max()*.025
+           unique=support&(Q<U*.25)
+           def excess(mask):
+            return float(np.linalg.norm(U[mask]@residual[mask])/max(np.linalg.norm(Z)*np.linalg.norm(U[mask]),eps))
+           # Simultaneous note may only change energy ratios, so compare one vs two nonnegative templates.
+           g=np.stack([Q,U],axis=1); gram=g.T@g; rhs=g.T@Z
+           both=np.linalg.solve(gram+np.eye(2)*1e-8,rhs); both=np.maximum(both,0)
+           # Exact NNLS for two components: choose best feasible interior or single column.
+           lower=np.maximum(rhs[0],0);upper_only=np.maximum(rhs[1],0)
+           e0=np.sum((Z-Q[:,None]*lower)**2,axis=0)
+           e1=np.sum((Z-U[:,None]*upper_only)**2,axis=0)
+           e2=np.sum((Z-g@both)**2,axis=0)
+           improvement=float(np.maximum(e0-np.minimum(e1,e2),0).sum()/max(e0.sum(),eps))
+           # Upper-pitch evidence without its exact template: multiples of pitch vs remaining lower harmonics.
+           low=freq(n);hi=freq(upper)
+           band=np.zeros(len(f),dtype=bool)
+           for h in range(1,9):
+            band|=abs(f-hi*h)<=max(5,hi*h*.012)
+           band=band[keep]
+           comb=float(np.linalg.norm(residual[band])/max(np.linalg.norm(Z[band]),eps))
+           return [excess(support),excess(unique),improvement,comb]
           rows=[]
           programs=[0,9,10,11,14,16,19,24]
           for p in programs:
@@ -75,6 +110,7 @@ jobs:
             for interval in [12,19]:
              # Reference lower excitation separate render and velocity; no upper note template.
              template=place(render(p,n,68,.60),.16)
+             upper_template=place(render(p,n+interval,68,.60),.16)
              for length in [.36,.74]:
               lower=place(render(p,n,86,length),.16)
               for wet in [False,True]:
@@ -91,7 +127,7 @@ jobs:
                   up=place(render(p,n+interval,78,.45),.16+lag)
                   y+=up*rms(lower)/max(rms(up),eps)*10**(level/20)
                  y=fx(y)
-                 row={'program':p,'pitch':n,'interval':interval,'length':length,'wet':wet,'lag':lag,'level':level,'label':int(lag is not None),'features':features(y,template,n,n+interval)}
+                 row={'program':p,'pitch':n,'interval':interval,'length':length,'wet':wet,'lag':lag,'level':level,'label':int(lag is not None),'features':features(y,template,n,n+interval)+multi_features(y,template,upper_template,n,n+interval)}
                  rows.append(row)
           # Rank feature discriminability and select thresholds only on other instrument programs.
           def auc(y,s):
@@ -100,7 +136,7 @@ jobs:
           def stat(y,p):
            y=np.array(y);p=np.array(p);tp=int(sum((y==1)&(p==1)));fp=int(sum((y==0)&(p==1)));fn=int(sum((y==1)&(p==0)))
            return {'tp':tp,'fp':fp,'fn':fn,'f1':round(2*tp/max(2*tp+fp+fn,1),3),'fpr':round(fp/max(sum(y==0),1),3),'recall':round(tp/max(sum(y==1),1),3)}
-          names=['relative_strength','envelope_independence','upper_novelty','template_excess']
+          names=['relative_strength','envelope_independence','upper_novelty','template_excess','full_template_excess','unique_template_excess','two_template_gain','harmonic_comb_excess']
           Y=np.array([r['label'] for r in rows]);X=np.array([r['features'] for r in rows]);P=np.array([r['program'] for r in rows])
           for j,k in enumerate(names):
            pred=np.zeros(len(rows),dtype=int)
@@ -118,7 +154,62 @@ jobs:
             ix=np.array([r['wet']==wet for r in rows]);print('TAIL',k,wet,json.dumps(stat(Y[ix],pred[ix])),flush=True)
            for p in programs:
             ix=P==p;print('PATCH',k,p,json.dumps(stat(Y[ix],pred[ix])),flush=True)
+           for wet in [False,True]:
+            for lag in [0.,.09,.25]:
+             ix=np.array([r['wet']==wet and (r['lag']==lag or r['lag'] is None) for r in rows]);print('CROSS',k,wet,lag,json.dumps(stat(Y[ix],pred[ix])),flush=True)
+          x.tofile('christmas.f32')
           pathlib.Path('note-ownership.json').write_text(json.dumps(rows,indent=2))
+          PY
+      - name: Run actual production factor engine and inspect raw mixture
+        run: |
+          cat > engine.cjs <<'JS'
+          const fs=require('fs');
+          const code=fs.readFileSync('Engineering/layer-engine.js','utf8');
+          const f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,transcribe,templateNotes,F,K,getState:()=>state};')(()=>{});
+          const buf=fs.readFileSync('christmas.f32');const x=new Float32Array(buf.buffer.slice(buf.byteOffset,buf.byteOffset+buf.byteLength));
+          f.discover(x);const st=f.getState();const model=f.transcribe();
+          const target=[38,42,59,84];
+          const factors=Array.from({length:f.K},(_,k)=>({k,notes:f.templateNotes(st.W,k).notes.map(n=>n.midi).sort((a,b)=>a-b),a:Array.from(st.H.slice(k*st.T,(k+1)*st.T)),w:Array.from({length:f.F},(_,j)=>st.W[j*f.K+k])}));
+          console.log('FACTORS',JSON.stringify(factors.map(({k,notes})=>({k,notes}))));
+          fs.writeFileSync('christmas-factors.json',JSON.stringify({dt:st.hop/16000,tracks:model.tracks,factors}));
+          JS
+          node engine.cjs
+          python - <<'PY'
+          import numpy as np,json
+          from scipy import signal
+          x=np.fromfile('christmas.f32',dtype='float32');sr=16000;d=json.load(open('christmas-factors.json'));dt=d['dt']
+          target={38,42,59,84}
+          fac=sorted(d['factors'],key=lambda k:(-len(set(k['notes'])&target),len(set(k['notes'])^target)))[0]
+          print('TUPLE_MATCH',json.dumps({'factor':fac['k'],'notes':fac['notes'],'exact':set(fac['notes'])==target,'overlap':len(set(fac['notes'])&target)}),flush=True)
+          # If historical tuple absent, inspect best overlap explicitly as a different candidate.
+          notes=sorted(fac['notes']);a=np.array(fac['a']);times=np.arange(len(a))*dt
+          peaks,_=signal.find_peaks(a,prominence=.10*a.max(),distance=max(1,round(.10/dt)))
+          f,t,z=signal.stft(x,fs=sr,nperseg=2048,noverlap=2048-160);p=abs(z)**2
+          band=[]
+          for n in notes:
+           hz=440*2**((n-69)/12);band.append(p[abs(f-hz)<=max(12,hz*.018)].sum(0))
+          band=np.array(band); logs=[]
+          for i in peaks:
+           ti=times[i];ix=(t>=ti-.08)&(t<=ti+.08)
+           if ix.sum()<3:continue
+           pp=p[:,ix]; avg=pp.mean(1); b=band[:,ix]
+           if not len(b):continue
+           # Measure within raw mixture, not factor reconstructions. Peak timing is not true onset timing.
+           peak_times=t[ix][np.argmax(b,axis=1)]
+           vals=10*np.log10(np.maximum(b.mean(1),1e-12)); rel=vals-vals.mean()
+           flat=np.exp(np.mean(np.log(avg[1:]+1e-12)))/max(avg[1:].mean(),1e-12)
+           logs.append({'t':float(ti),'flat':float(flat),'spread_ms':float(1000*np.ptp(peak_times)),'ratios_db':rel.tolist()})
+          for lo,hi in [(0,65),(65,74),(74,104),(104,115),(115,132),(0,132)]:
+           rs=[r for r in logs if lo<=r['t']<hi]
+           if not rs:continue
+           print('RAW_FACTOR',json.dumps({'lo':lo,'hi':hi,'n':len(rs),'flat_median':float(np.median([r['flat'] for r in rs])),'peak_spread_ms':float(np.median([r['spread_ms'] for r in rs])),'relative_band_median_db':np.median([r['ratios_db'] for r in rs],axis=0).tolist(),'relative_band_iqr_db':np.ptp(np.percentile([r['ratios_db'] for r in rs],[25,75],axis=0),axis=0).tolist()}),flush=True)
+          # Actual repeated note tuples in transcribe, not presumed historical match.
+          from collections import Counter
+          for tr in d['tracks']:
+           es=[e for e in tr['events'] if not e.get('noise')]; groups={}
+           for e in es:groups.setdefault(round(e['t'],3),[]).append(e['midi'])
+           c=Counter(tuple(sorted(v)) for v in groups.values())
+           print('TRACK_TUPLES',json.dumps({'id':tr['id'],'top':c.most_common(4)}),flush=True)
           PY
       - uses: actions/upload-artifact@v4
         with:
