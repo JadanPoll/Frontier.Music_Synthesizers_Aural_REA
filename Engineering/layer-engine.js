@@ -249,9 +249,11 @@ function buildGroups(W,H,T,hop,len){
 }
 function discover(x){
  const hop=Math.max(512,Math.ceil(x.length/2600)),T=Math.max(1,Math.ceil(x.length/hop)),V=new Float32Array(F*T),flux=new Float32Array(T),prev=new Float32Array(F);
+ const broad={energy:new Float64Array(T),flat:new Float64Array(T),hi:new Float64Array(T),mx:0,step:hop/SR};
  let max=0;
- for(let t=0;t<T;t++){spectrum(x,t*hop);let fl=0;
-  for(let f=0;f<F;f++){let v=Math.hypot(re[f],im[f])/N;if(f===0)v=0;V[f*T+t]=v;max=Math.max(max,v);fl+=Math.max(0,v-prev[f]);prev[f]=v;}flux[t]=fl;
+ for(let t=0;t<T;t++){spectrum(x,t*hop);let fl=0,power=0,high=0,log=0,count=0;
+  for(let f=0;f<F;f++){let v=Math.hypot(re[f],im[f])/N;if(f===0)v=0;V[f*T+t]=v;max=Math.max(max,v);fl+=Math.max(0,v-prev[f]);prev[f]=v;const p=(v*N)**2;power+=p;if(f>=Math.ceil(2200*N/SR)&&f<=Math.floor(7000*N/SR)){high+=p;log+=Math.log(p+1e-12);count++;}}flux[t]=fl;
+  broad.energy[t]=high;broad.flat[t]=Math.exp(log/Math.max(1,count))/(high/Math.max(1,count)+1e-12);broad.hi[t]=high/Math.max(EPS,power);broad.mx=Math.max(broad.mx,high);
   if(t%100===0)progress('Reading spectrogram',20*t/T);
  }
  if(max<1e-7)throw Error('No substantial audio signal found.');
@@ -268,7 +270,7 @@ function discover(x){
   let q=0;for(let k=0;k<K;k++)q+=W[f*K+k]*H[k*T+t];let v=V[f*T+t];err+=Math.abs(v-q);total+=v;
  }
  exposureWindows(W,H,T,hop,groups,x.length);
- state={x,W,H,T,hop,groups};progress('Grouping timbres',100);
+ state={x,W,H,T,hop,groups,broad};progress('Grouping timbres',100);
  postMessage({kind:'ready',groups,relations,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
 }
 function render(id,from,duration,other=false){
@@ -419,8 +421,8 @@ function inferPalette(g,fp,templates){
 function noteEvents(series,dt,start,stop){
  const out=[];let top=0;for(const a of series)for(let v of a)top=Math.max(top,v);
  if(top<EPS)return out;
- for(let n=0;n<series.length;n++){const a=series[n];let mx=0;for(let v of a)mx=Math.max(mx,v);if(mx<top*.045)continue;
-  const on=Math.max(mx*.19,top*.035),off=on*.55;let begin=-1,peak=0,last=0;
+ for(let n=0;n<series.length;n++){const a=series[n];let mx=0;for(let v of a)mx=Math.max(mx,v);if(mx<top*.15)continue;
+  const on=Math.max(mx*.30,top*.15),off=on*.55;let begin=-1,peak=0,last=0;
   function close(t){if(begin<0)return;const x=Math.max(start,(begin-.5)*dt),y=Math.min(stop,(t-.5)*dt);if(y-x>=Math.max(.085,dt*1.35))out.push({midi:n+24,t:x,d:y-x,velocity:clamp(Math.round(40+50*Math.sqrt(peak/top)),25,100)});begin=-1;peak=0;}
   for(let t=0;t<=a.length;t++){const v=t<a.length?a[t]:0;
    if(t*dt<start-dt||t*dt>stop+dt){if(begin>=0)close(t);continue;}
@@ -448,7 +450,20 @@ function transcribe(){
   if(max>EPS){for(let t=1;t<T;t++){const rise=(noise[t]-noise[t-1])/max;if(rise>.20&&noise[t]>=max*.18&&t*dt-last>=.12){hits.push({midi:42,t:t*dt,d:.085,velocity:clamp(Math.round(45+42*Math.sqrt(noise[t]/max)),30,90),noise:true});last=t*dt;}}}
   tracks.push({id:g.id,events:[...events,...hits].sort((a,b)=>a.t-b.t),palette,templates:g.members.map(k=>({factor:k,...templates[k]})),pitchEvents:events.length,noiseEvents:hits.length});
  }
- return {duration,dt,tracks,method:'factor-template harmonic peaks + activation events'};
+ // Supplement missing unpitched activity using measured broadband novelty.
+ // It is a separate unassigned cue, never evidence of a particular instrument.
+ const q=state.broad,existing=tracks.flatMap(t=>t.events.filter(e=>e.noise)),hits=[];
+ if(q&&q.mx>EPS){const {energy,flat,hi,mx,step}=q;let last=-Infinity;
+  for(let t=1;t<energy.length-1;t++){
+   if(energy[t]<energy[t-1]||energy[t]<energy[t+1]||energy[t]<mx*.04||flat[t]<.16||hi[t]<.04||t*step-last<.12)continue;
+   let prev=0;for(let j=Math.max(0,t-4);j<t-1;j++)prev=Math.max(prev,energy[j]);
+   if(energy[t]<prev*2.4+mx*.015)continue;
+   const time=Math.max(0,t*step-.025);if(existing.some(e=>Math.abs(e.t-time)<.12))continue;
+   hits.push({midi:42,t:time,d:.085,velocity:clamp(Math.round(42+45*Math.sqrt(energy[t]/Math.max(EPS,mx))),35,90),noise:true});last=time;
+  }
+ }
+ if(hits.length)tracks.push({id:-1,events:hits,palette:{match:'noise',harmonics:[],tonal:0},templates:[],pitchEvents:0,noiseEvents:hits.length,unassigned:true});
+ return {duration,dt,tracks,method:'factor-template harmonic peaks + activation events; optional broadband transient cues'};
 }
 
 // Render note events through a small, replaceable palette, not an audio-to-audio model.
