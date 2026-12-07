@@ -1,4 +1,4 @@
-name: Real piece constituent manipulation flow
+name: Arrangement-anchor factor audit
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -8,48 +8,65 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 71a0aa90c7f8dc89ca7920eab1c512e63e3f4b55
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-      - name: Exercise actual production worker on three complete pieces
+          ref: 83ddd9fedc70fdb286d1ba1bbed7fb85058960d0
+      - name: Decode recordings and run actual worker
         run: |
           python -m pip install -q imageio-ffmpeg
-          mkdir -p "$RUNNER_TEMP/bin"
-          ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
-          export PATH="$RUNNER_TEMP/bin:$PATH"
-          cat > prepare.py <<'PY'
-          import pathlib,subprocess,json
-          names=['EastWing_v2.mp3','Ice_Sewer_v3.mp3','Christmas Day.mp3'];cases=[]
-          for i,n in enumerate(names):
-           p=pathlib.Path('Database')/n
-           if not p.exists():raise FileNotFoundError(p)
-           key=f'piece-{i}';a=subprocess.check_output(['ffmpeg','-v','error','-i',str(p),'-ac','1','-ar','16000','-f','f32le','-'])
-           pathlib.Path(key+'.f32').write_bytes(a);cases.append(dict(name=key,at=[24,32,32][i]))
-          json.dump(cases,open('cases.json','w'))
+          python - <<'PY'
+          import subprocess,pathlib,imageio_ffmpeg
+          for i,n in enumerate(['EastWing_v2.mp3','Ice_Sewer_v3.mp3','Christmas Day.mp3']):
+           pathlib.Path(f'piece-{i}.f32').write_bytes(subprocess.check_output([imageio_ffmpeg.get_ffmpeg_exe(),'-v','error','-i','Database/'+n,'-ac','1','-ar','16000','-f','f32le','-']))
           PY
-          python prepare.py
-          cat > flow.cjs <<'JS'
+          cat > audit.cjs <<'JS'
           const fs=require('fs'),src=fs.readFileSync('Engineering/layer-engine.js','utf8');
-          for(const c of JSON.parse(fs.readFileSync('cases.json'))){
-           const bytes=fs.readFileSync(c.name+'.f32'),x=new Float32Array(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength)),msgs=[],q=[],f=new Function('postMessage','setTimeout','let onmessage;\n'+src+'\nreturn {onmessage,render,transcribe,getState:()=>state};')(m=>{if(m.kind!=='progress')msgs.push(m)},fn=>q.push(fn));
-           const send=data=>f.onmessage({data});send({kind:'analyze',samples:x});const st=f.getState(),original=st.groups,W=st.W,H=st.H,at=c.at,duration=Math.min(8,x.length/16000-at),target=original.reduce((a,b)=>a.members.length>=b.members.length?a:b),base=f.render(target.id,at,duration),start=Date.now();
-           send({kind:'groupView',mode:'factors',request:1});const first=msgs.at(-1);if(first.kind!=='groupView')throw Error(JSON.stringify(first));const ids=first.groups.filter(g=>target.members.includes(g.factor)).map(g=>g.id),other=first.groups.find(g=>!target.members.includes(g.factor));const y=f.render(ids,at,duration);
-           let err=0,den=0;for(let i=0;i<base.length;i++){err+=(base[i]-y[i])**2;den+=base[i]**2;}
-           const rel=Math.sqrt(err/Math.max(den,1e-20));if(rel>1e-5||st.W!==W||st.H!==H||first.groups.length!==16)throw Error('factor union mismatch');
-           // Test actual selected-factor note recovery and palette synthesis.
-           const notes=f.transcribe(),events=notes.tracks.filter(t=>ids.includes(t.id)).flatMap(t=>t.events);
-           if(!notes.tracks.filter(t=>t.id>=0).every(t=>t.templates.length===1))throw Error('factor notes not scoped');
-           // Full-length export of a cross-group union; same waveform as direct rendering.
-           const union=other?[...ids,other.id]:ids,raw=f.render(union,0,x.length/16000);
-           send({kind:'layerExport',id:union[0],ids:union,request:2});while(q.length)q.shift()();const exp=msgs.find(m=>m.kind==='layerExport'&&m.request===2);if(!exp||exp.samples.length!==raw.length)throw Error('missing union export');let max=0;for(let i=0;i<raw.length;i++)max=Math.max(max,Math.abs(exp.samples[i]-raw[i]));if(max>1e-5)throw Error('export mismatch');
-           send({kind:'groupView',mode:'groups',request:3});const restored=f.render(target.id,at,duration);if(restored.some((v,i)=>v!==base[i])||st.groups!==original)throw Error('original not restored');
-           const t=Date.now();send({kind:'groupView',mode:'factors',request:4});const cached=Date.now()-t;
-           console.log('REAL_FLOW',JSON.stringify({piece:c.name,seconds:x.length/16000,originalGroups:original.length,splitMembers:target.members.length,firstViewMs:first.meta.viewBuildMs,cacheSwitchMs:cached,relativeError:rel,unionExportMaxError:max,selectedNoteEvents:events.length,originalRestored:true,sameDictionary:true}));
+          const cases=[
+           {name:'EastWing',file:'piece-0.f32',positive:[[12,24],[57,69]],negative:[[1,9],[38,45],[74,88]],target:'dense-section additions',at:24},
+           {name:'Ice_Sewer',file:'piece-1.f32',positive:[[17,23],[37,62]],negative:[[1,15]],target:'drum-section additions',at:24},
+           {name:'Christmas_Day',file:'piece-2.f32',positive:[[117,129]],negative:[],target:'exposed outro sound',at:24}
+          ];
+          function wav(x,sr=16000){const b=Buffer.alloc(44+x.length*2);b.write('RIFF');b.writeUInt32LE(b.length-8,4);b.write('WAVEfmt ',8);b.writeUInt32LE(16,16);b.writeUInt16LE(1,20);b.writeUInt16LE(1,22);b.writeUInt32LE(sr,24);b.writeUInt32LE(sr*2,28);b.writeUInt16LE(2,32);b.writeUInt16LE(16,34);b.write('data',36);b.writeUInt32LE(x.length*2,40);for(let i=0;i<x.length;i++)b.writeInt16LE(Math.round(Math.max(-1,Math.min(1,x[i]))*32767),44+i*2);return b;}
+          function rms(x){let s=0;for(const v of x)s+=v*v;return Math.sqrt(s/x.length);}
+          fs.mkdirSync('auditions',{recursive:true});const manifests=[];
+          for(const c of cases){
+           const b=fs.readFileSync(c.file),x=new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength)),msgs=[];
+           const f=new Function('postMessage','let onmessage;\n'+src+'\nreturn {onmessage,render,getState:()=>state};')(m=>{if(m.kind!=='progress')msgs.push(m)});
+           const send=data=>f.onmessage({data});send({kind:'analyze',samples:x});const st=f.getState();if(!st)throw Error('analysis failed '+JSON.stringify(msgs.at(-1)));
+           const groups=st.groups, {W,H,T,hop}=st,K=16,F=W.length/K;
+           // Scale-invariant modeled magnitude power proxy (not physical source energy).
+           const norms=Array.from({length:K},(_,k)=>{let z=0;for(let j=0;j<F;j++)z+=W[j*K+k]**2;return z;});
+           function power(k,windows){let z=0,n=0;for(let t=0;t<T;t++){const s=t*hop/16000;if(windows.some(([a,b])=>s>=a&&s<b)){z+=norms[k]*H[k*T+t]**2;n++;}}return n?z/n:0;}
+           const whole=Array.from({length:K},(_,k)=>power(k,[[0,x.length/16000]])),floor=Math.max(...whole)*1e-8;
+           const rows=whole.map((all,k)=>{const p=power(k,c.positive),n=power(k,c.negative),q=power(k,[[24,36]]);return {k,all,p,n,q,contrast:10*Math.log10((p+floor)/((c.negative.length?n:all)+floor)),anchorShare:p/(all+floor)}});
+           // Restrict to factors contributing appreciably in the test passage; use its power only as an audibility eligibility gate, not a label.
+           const eligible=rows.filter(r=>r.q>=Math.max(...rows.map(r=>r.q))*.005);
+           const ranked=eligible.sort((a,b)=>b.contrast-a.contrast),selected=ranked.slice(0,4).map(r=>r.k);
+           const gp=groups.map(g=>{let p=0,n=0,all=0;for(const k of g.members){p+=rows[k].p;n+=rows[k].n;all+=rows[k].all;}return {id:g.id, members:g.members,score:10*Math.log10((p+floor)/((c.negative.length?n:all)+floor))};});
+           const base=c.name==='EastWing'?gp.reduce((a,b)=>a.members.length>=b.members.length?a:b):gp.sort((a,b)=>b.score-a.score)[0];
+           const from=c.at,dur=12,baseline=f.render(base.id,from,dur);
+           send({kind:'groupView',mode:'factors',request:1});const view=msgs.at(-1);if(view.kind!=='groupView')throw Error(JSON.stringify(view));
+           const ids=ks=>view.groups.filter(g=>ks.includes(g.factor)).map(g=>g.id);
+           const refined=f.render(ids(selected),from,dur),other=f.render(ids(selected),from,dur,true);
+           const mix=x.slice(from*16000,(from+dur)*16000);
+           // Randomize three candidate clips deterministically; mix provided separately.
+           const clips=[{name:'baseline group',members:base.members,x:baseline},{name:'top-four anchor-ranked factors',members:selected,x:refined},{name:'complement of selected factors',members:rows.map(r=>r.k).filter(k=>!selected.includes(k)),x:other}];
+           const order=c.name==='EastWing'?[1,0,2]:c.name==='Ice_Sewer'?[2,1,0]:[0,2,1];
+           // Single common attenuation prevents clipping without erasing differences in gain.
+           let peak=0;for(const a of [mix,...clips.map(z=>z.x)])for(const v of a){if(!Number.isFinite(v))throw Error('nonfinite samples');peak=Math.max(peak,Math.abs(v));}
+           const gain=Math.min(1,.95/Math.max(peak,1e-9)),scaled=a=>Float32Array.from(a,v=>v*gain);
+           fs.writeFileSync('auditions/'+c.name+'_reference.wav',wav(scaled(mix)));
+           const packet=new Float32Array((dur*3+2)*16000);order.forEach((idx,i)=>packet.set(scaled(clips[idx].x),i*(dur+1)*16000));
+           fs.writeFileSync('auditions/'+c.name+'_ABC.wav',wav(packet));
+           const manifest={piece:c.name,target:c.target,anchors:c.positive,negative:c.negative,from,duration:dur,rows,groups:gp,selected,baseline:base.members,gain,order:order.map((j,i)=>({label:'ABC'[i],start:i*(dur+1),kind:clips[j].name,members:clips[j].members,rms:rms(clips[j].x)}))};
+           manifests.push(manifest);console.log('ANCHOR_RESULT',JSON.stringify(manifest));
           }
+          fs.writeFileSync('auditions/ANSWER_KEY.json',JSON.stringify(manifests,null,2));
           JS
-          node flow.cjs
+          node audit.cjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blinded-arrangement-auditions
+          path: auditions/
