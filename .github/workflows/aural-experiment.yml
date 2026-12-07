@@ -1,4 +1,4 @@
-name: Recurring attack and resonance consistency audit
+name: Resonance hypothesis counterfactual matrix
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: 83ddd9fedc70fdb286d1ba1bbed7fb85058960d0
-      - name: Test recurrence and measured decay gates against recorded sources
+      - name: Cross actual recorded drum events with varied accompaniment contexts
         run: |
           python -m pip install -q numpy scipy imageio-ffmpeg
           python - <<'PY'
@@ -184,43 +184,102 @@ jobs:
            co=np.linalg.lstsq(np.stack([b,c],axis=1),a,rcond=None)[0]
            v.update(low_drum_gain=round(float(co[0]),3),low_accomp_gain=round(float(co[1]),3),low_si_sdri=round(sdr(a,b)-sdr(b+c,b),2))
            return v
-          # Previously used organ remixes plus disjoint piano/drum recordings.
+          # Causal probe: preserve a recorded drum waveform while changing independent accompaniment.
+          # Repetition uses actual recorded samples, not artificial sinusoids. Pitch changes use actual
+          # B/A/G sections of the organ. Piano circular shifts deliberately break co-onset timing.
           from concurrent.futures import ThreadPoolExecutor
           root='https://raw.githubusercontent.com/CarlSouthall/MDBDrums/master/'
-          roster=[('BebopJazz',1,3),('FunkJazz',1,3),('SwingJazz',2,3),('CoolJazz',2,3),('ModalJazz',1,3),('LatinJazz',2,3)]
+          roster=[('CoolJazz',2,3),('ModalJazz',1,3),('LatinJazz',2,3)]
           def fetch(task):
            name,k=task; title='MusicDelta_'+name
            url=root+urllib.parse.quote(f'MDB Drums/audio/multi-tracks/{title}/{title}_STEMS/{title}_STEM_{k:02d}.wav')
            return (name,k),decode(url)
           with ThreadPoolExecutor(max_workers=6) as pool:
-           stems=dict(pool.map(fetch,[(n,k) for n,d,p in roster for k in ([d] if n in ['BebopJazz','FunkJazz','SwingJazz'] else [d,p])]))
-          rows=[]; negatives=[]
-          for i,(name,d,p) in enumerate(roster):
-           drum=stems[name,d]; dr=drum[8*sr:12*sr]
-           if i<3: anchor=x[:4*sr]; accomp=x[4*sr:8*sr]; condition='organ'
+           stems=dict(pool.map(fetch,[(n,k) for n,d,p in roster for k in (d,p)]))
+          def event_wave(e,n):
+           t=round(e['time']*sr); start=max(0,t-160); stop=min(n,start+round(e['duration']*sr))
+           times=np.arange(stop-start)/sr
+           taper=np.minimum(times/.008,1)*np.minimum((times[-1]-times)/.025,1)
+           mat=np.stack([fun(2*np.pi*f*times)*np.exp(-times/e['decay_seconds'])*taper for f in e['frequencies'] for fun in (np.cos,np.sin)],axis=1)
+           return start,stop,mat@np.array(e['coefficients'])
+          def feature(e,m,anchor,base):
+           start,stop,y=event_wave(e,len(m)); t=round(e['time']*sr)
+           fi=e['frequencies'][int(np.argmax(np.linalg.norm(np.array(e['coefficients']).reshape(-1,2),axis=1)))]
+           # Mode energy estimated by narrow-band quadrature, separate pre-hit and post-hit windows.
+           def mode(a):
+            if len(a)<64:return 0.
+            w=np.hanning(len(a)); c=np.exp(-2j*np.pi*fi*np.arange(len(a))/sr)
+            return float(abs(np.dot(a*w,c))/max(w.sum(),eps))
+           pre=m[max(0,t-int(.13*sr)):max(0,t-int(.02*sr))]
+           post=m[t:min(len(m),t+int(.13*sr))]
+           prepost=20*np.log10((mode(post)+1e-7)/(mode(pre)+1e-7)) if len(pre)>=.07*sr else 0.
+           # Is the same mode also present in an exposed accompaniment reference?
+           anc=anchor[max(0,t-160):min(len(anchor),t+int(.13*sr))]
+           anc_rel=20*np.log10((mode(anc)+1e-7)/(mode(post)+1e-7))
+           return {'f':fi,'prepost':float(prepost),'anchor_rel':float(anc_rel),'tau':e['decay_seconds']},(start,stop,y)
+          def test(name,cond,dr,acc,anchor):
+           m=dr+acc; ys,_=compare(m,anchor); base=ys['HPSS']; body=ys['aligned_local']; _,ev=resonators(base,body)
+           sums={k:np.zeros(len(m)) for k in ['all','rise','anchor_veto','combined']}
+           events=[]
+           for e in ev:
+            f,(a,b,y)=feature(e,m,anchor,base)
+            # Score exact local change in squared drum reconstruction error before cross-event interactions.
+            # This is oracle evaluation ONLY, never fed into the masks.
+            err=dr[a:b]-base[a:b]; improvement=float(2*np.dot(err,y)-np.dot(y,y))
+            norm=float(np.dot(y,y)); useful=improvement>0
+            events.append({'t':e['time'],**f,'benefit':improvement,'energy':norm,'useful':bool(useful)})
+            for k,ok in [('all',True),('rise',f['prepost']>=3),('anchor_veto',f['anchor_rel']<-6),('combined',f['prepost']>=3 and f['anchor_rel']<-6)]:
+             if ok:sums[k][a:b]+=y
+           scores={}
+           if rms(dr)>1e-8:
+            scores={k:metrics(base+y,dr,acc,m) for k,y in sums.items()}
+            scores['HPSS']=metrics(base,dr,acc,m)
            else:
-            piano=stems[name,p]; accomp=piano[8*sr:12*sr]; condition='piano'
-            def fingerprint(y):
-             q=np.mean(abs(stft(y))**2,axis=1)**.5
-             return q/max(np.linalg.norm(q),eps)
-            f=fingerprint(accomp); anchors=[piano[t:t+4*sr] for t in range(0,len(piano)-4*sr+1,4*sr) if t!=8*sr and rms(piano[t:t+4*sr])>1e-5]
-            anchor=max(anchors,key=lambda a:np.dot(f,fingerprint(a)))
-           for ratio in [-6,0,6]:
-            dd=dr*rms(accomp)*10**(ratio/20)/max(rms(dr),eps); m=dd+accomp
-            ys,ev=variants(m,anchor); row={'name':name,'condition':condition,'ratio':ratio,'scores':{k:metrics(y,dd,accomp,m) for k,y in ys.items()},'events':{'body':len(ev['body']),'hybrid':len(ev['hybrid']),'gates':ev['gates']}}
-            rows.append(row); print('CASE',json.dumps(row),flush=True)
-           ys,ev=variants(accomp,anchor); negatives.append({'name':name,'condition':condition,'output_db':{k:round(db((rms(y)/rms(accomp))**2),2) for k,y in ys.items()},'events':{k:len(v) for k,v in ev.items()}})
-          for c in ['organ','piano']:
-           rs=[r for r in rows if r['condition']==c]; methods=list(rs[0]['scores'])
-           for k in methods:
-            print('SUMMARY',c,k,json.dumps({**{v:round(float(np.median([r['scores'][k][v] for r in rs])),3) for v in rs[0]['scores'][k]},'paired_delta':round(float(np.median([r['scores'][k]['si_sdri']-r['scores']['HPSS']['si_sdri'] for r in rs])),3),'wins':int(sum(r['scores'][k]['si_sdri']>r['scores']['HPSS']['si_sdri'] for r in rs))}),flush=True)
-           print('NEGATIVE',c,json.dumps([r for r in negatives if r['condition']==c]),flush=True)
-          for t in [24,28,32]:
-           a=t%16; ys,ev=variants(x[t*sr:(t+4)*sr],x[a*sr:(a+4)*sr])
-           print('ICE',t,json.dumps(ev['gates']),flush=True)
-          pathlib.Path('recurrence-results.json').write_text(json.dumps({'rows':rows,'negative':negatives},indent=2))
+            scores={k:round(db((rms(base+y)/max(rms(acc),eps))**2),2) for k,y in sums.items()}
+            scores['HPSS']=round(db((rms(base)/max(rms(acc),eps))**2),2)
+           return {'name':name,'condition':cond,'events':events,'scores':scores}
+          rows=[]
+          for name,d,p in roster:
+           dr=stems[name,d][8*sr:12*sr]; piano=stems[name,p][8*sr:12*sr]
+           anchor_p=stems[name,p][12*sr:16*sr]
+           dr=dr/max(rms(dr),eps)*.05
+           def leveled(a):return a/max(rms(a),eps)*.05
+           # Actual pitches/arrangements: each organ block uses its own recording, so no assertion
+           # that pitch alone changes. Same drum and gain held fixed across all backgrounds.
+           for label,start in [('organ_B',0),('organ_A',8),('organ_G',12)]:
+            acc=leveled(x[start*sr:(start+4)*sr]); anchor=acc.copy()
+            rows.append(test(name,label,dr,acc,anchor))
+           # Timing and repetition interventions on the exact piano recording.
+           for label,acc,anc in [('piano_original',piano,anchor_p),('piano_shift',np.roll(piano,int(.237*sr)),np.roll(anchor_p,int(.237*sr))),('piano_repeat',np.tile(piano[:sr],4),np.tile(anchor_p[:sr],4))]:
+            acc=leveled(acc); anc=leveled(anc)
+            rows.append(test(name,label,dr,acc,anc))
+            rows.append(test(name,label+'_only',np.zeros_like(dr),acc,anc))
+          for row in rows:
+           ev=row['events']; print('MATRIX',json.dumps({'name':row['name'],'condition':row['condition'],'n':len(ev),'useful':sum(e['useful'] for e in ev),'scores':row['scores']}),flush=True)
+          # Counterfactual consistency: same detected event under distinct actual pitches, or timing shifts.
+          for name,_,_ in roster:
+           rr={r['condition']:r for r in rows if r['name']==name}
+           for aa,bb in [('organ_B','organ_A'),('organ_B','organ_G'),('piano_original','piano_shift'),('piano_original','piano_repeat')]:
+            a,b=rr[aa]['events'],rr[bb]['events']; pairs=[]
+            for e in a:
+             if not b:continue
+             v=min(b,key=lambda q:abs(q['t']-e['t']))
+             if abs(v['t']-e['t'])<=.045:pairs.append((e,v))
+            print('COUNTERFACTUAL',json.dumps({'name':name,'a':aa,'b':bb,'matched':len(pairs),'a_events':len(a),'b_events':len(b),'stable':sum(abs(e['f']-v['f'])<=max(5,.07*e['f']) for e,v in pairs),'both_useful':sum(e['useful'] and v['useful'] for e,v in pairs)}),flush=True)
+          for c in ['organ','piano','negative']:
+           rs=[r for r in rows if (r['condition'].startswith('organ') if c=='organ' else (r['condition'].startswith('piano') and not r['condition'].endswith('_only')) if c=='piano' else r['condition'].endswith('_only'))]
+           es=[e for r in rs for e in r['events']]
+           for k,ok in [('all',lambda e:True),('rise',lambda e:e['prepost']>=3),('anchor_veto',lambda e:e['anchor_rel']<-6),('combined',lambda e:e['prepost']>=3 and e['anchor_rel']<-6)]:
+            kept=[e for e in es if ok(e)]
+            ss=[r['scores'][k] for r in rs]
+            score={'accepted':len(kept),'total':len(es),'useful':sum(e['useful'] for e in kept),'benefit_sum':float(sum(e['benefit'] for e in kept))}
+            if c=='negative':score['median_output_delta_db']=float(np.median([r['scores'][k]-r['scores']['HPSS'] for r in rs]))
+            else:
+             score.update(median_paired_si_sdri_delta=float(np.median([r['scores'][k]['si_sdri']-r['scores']['HPSS']['si_sdri'] for r in rs])),drum_gain=float(np.median([v['drum_gain'] for v in ss])),accomp_gain=float(np.median([v['organ_gain'] for v in ss])))
+            print('GATE',c,k,json.dumps(score),flush=True)
+          pathlib.Path('redteam-matrix.json').write_text(json.dumps(rows,indent=2))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: recurrence-metrics
-          path: recurrence-results.json
+          name: redteam-matrix
+          path: redteam-matrix.json
