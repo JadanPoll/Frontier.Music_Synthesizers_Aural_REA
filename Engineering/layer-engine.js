@@ -102,11 +102,14 @@ function fingerprint(W,H,T,k,hop){
  for(let f=0;f<F;f++){p[f]/=Math.max(ps,EPS);mx=Math.max(mx,p[f]);cent+=f*hz*p[f];}
  const peaks=[];for(let f=1;f<F-1;f++)if(p[f]>=p[f-1]&&p[f]>p[f+1]&&p[f]>.015*mx)peaks.push(f);
  if(!peaks.length){let b=1;for(let f=2;f<F;f++)if(p[f]>p[b])b=f;peaks.push(b);}
+ // Quadratic interpolation of log power removes most FFT-bin pitch quantization.
+ const peakHz=new Float64Array(F);
+ for(const f of peaks){const l=Math.log(Math.max(p[f-1],1e-20)),c=Math.log(Math.max(p[f],1e-20)),r=Math.log(Math.max(p[f+1],1e-20)),den=l-2*c+r;peakHz[f]=(f+(den<0?clamp(.5*(l-r)/den,-.5,.5):0))*hz;}
  const strongest=peaks.slice().sort((a,b)=>p[b]-p[a]).slice(0,5),roots=[];
- for(let f of strongest)for(let n=1;n<=4;n++){let q=f*hz/n;if(q>=38&&q<=1800)roots.push(q);}
- let root=Math.max(38,strongest[0]*hz),best=0,peakSum=0;
+ for(let f of strongest)for(let n=1;n<=4;n++){let q=peakHz[f]/n;if(q>=38&&q<=1800)roots.push(q);}
+ let root=Math.max(38,peakHz[strongest[0]]),best=0,peakSum=0;
  for(let f of peaks)peakSum+=p[f];
- for(let r of roots){let score=0;for(let f of peaks){let v=f*hz,o=Math.max(1,Math.round(v/r));if(o<=24&&Math.abs(v-o*r)<=Math.max(hz*1.1,v*.012))score+=p[f]/Math.sqrt(o);}if(score>best){best=score;root=r;}}
+ for(let r of roots){let score=0;for(let f of peaks){let v=peakHz[f],o=Math.max(1,Math.round(v/r));if(o<=24&&Math.abs(v-o*r)<=Math.max(hz*1.1,v*.012))score+=p[f]/Math.sqrt(o);}if(score>best){best=score;root=r;}}
  let harmonic=[];for(let n=1;n<=12;n++){let q=0,b=n*root,tol=Math.max(hz*1.1,b*.015);for(let f=Math.max(0,Math.ceil((b-tol)/hz));f<=Math.min(F-1,Math.floor((b+tol)/hz));f++)q+=p[f];harmonic.push(Math.sqrt(q));}
  const norm=Math.sqrt(harmonic.reduce((s,x)=>s+x*x,0))+EPS;harmonic=harmonic.map(x=>x/norm);
  let am=0;for(let t=0;t<T;t++){a[t]=H[k*T+t]*Math.sqrt(wn);am=Math.max(am,a[t]);}
