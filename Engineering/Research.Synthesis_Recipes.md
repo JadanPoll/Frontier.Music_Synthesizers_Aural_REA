@@ -146,3 +146,18 @@ Effective decision explanations:
 - If the only observations are a stable combination, learning its timbre may still be useful as a *composite patch*, but assigning an independent physical source is not justified.
 - Feature gain relative to an existing preset is more directly relevant than feature consistency alone; both can be deceived by correlated leakage.
 - Retain separate spectral and envelope decisions. No automatic new patch feature in the production viewer.
+
+
+## Experiment G: check repeat selectors on actual separator output
+
+[GitHub Actions run 47728770307](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47728770307), completed successfully. Reuse the six sampled musical mixtures and the original layer-engine.js masks from Experiment C. Use oracle source-to-layer association and note timing/pitch to isolate the exemplar-selection question. For each target pitch, train on the other three pitches; compare all eligible occurrences against choosing one occurrence per pitch by minimum complementary RMS ratio, minimum FFT-power cosine overlap, or maximum true-note SI-SDR (oracle only). Evaluate 144 held-out target notes.
+
+| Arrangement | All occurrences | RMS selection | Overlap selection | Oracle selection |
+|---|---:|---:|---:|---:|
+| Balanced | .325 | .327 | .327 | .327 |
+| Quiet overlap | .478 | .481 | .479 | .482 |
+| All | .402 | .404 | .403 | .404 |
+
+Mean temporal errors .311, .310, .311, .310; mean preset spectral error .507 for all four methods. Unlike Experiment F, choosing an occurrence did not improve actual mask-output reconstruction. The oracle itself brought no gain, so there is no evidence that choosing a better observable ranking signal would help on this particular matrix. Important scope: these arrangements repeat the same four-note patterns and relative onsets; they were not explicitly designed to vary the interference between repetitions. Thus the test challenges unconditional occurrence selection but does not settle the narrower hypothesis that *independently exposed* occurrences are valuable with actual NMF outputs. A discriminating follow-up would hold the target melody fixed and change competing notes, dynamics and rests across repeats; first check whether oracle selection helps before spending resources on new predictors.
+
+Decision: do not introduce overlap-based selection or cross-pitch confidence gates into the production viewer at this stage. The research supports conditional exposure and composite recipes as concepts, not a reliable blind source-learning rule. Prefer a user-selected example or a genuinely independent reference when necessary; label learned recipes as approximations of observed sound rather than recovered physical instrument identities.
