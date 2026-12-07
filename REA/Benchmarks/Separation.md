@@ -56,12 +56,27 @@ Recurring templates learned from aligned first-half sampled events improve media
 RSM method trace: [RSM-01.01/01.04] separate model and certificate; [RSM-06.03] keep the sampled→real counterexample trajectory; [RSM-10.13] stop universal tuning and reintegrate a conditional design.
 
 
-## Open question — does frequency weighting recover useful constituents?
+## C-SEP-05 — high-frequency weighting improves fit, not useful separation
 
 **Q.** Can quiet high-frequency content receive adequate representational capacity without sacrificing bass, pitched voices, or a manageable group count? EastWing v0.6.12 report gives input squared magnitude totals 53.02 (0–180Hz), 57.06 (180–2000Hz), .743 (2000–8000Hz), and respective squared-error ratios .091/.163/.359. Upper band is only ~.67% of input squared magnitude. Relative mismatch does not establish perceptual loss: ratio masks use original mixture magnitude/phase, and underestimation is not discarded audio. The reported low-band overestimate at 4–8s also does not establish audible bass leakage.
 
 **B.** Frequency-dependent weighting might allocate a useful basis to quiet percussion; it could equally allocate factors to bright pitched harmonics or noise. Prior art: [perceptually weighted NMF](https://research.itu.edu.tr/en/publications/perceptually-weighted-non-negative-matrix-factorization-for-blind/). The minimal probe is not a full auditory model.
 
-**Probe.** [Run 47776585485](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47776585485), experiment revision 47535824c5b44339614c3c7bfeb34b8883be8eba, worker pinned 3830951b680ef61da0676b3c324c2cc7ce8eaeff. Baseline actual worker versus 2x and 4x magnitude weighting for bins >=2kHz during fit and projection; undo weighting on W and renormalize with compensating H before grouping/rendering. For KL this is a weighted objective; initialization also changes, so not an isolated loss-only ablation. Rank16, same training frame selection, grouping and original-phase reconstruction. Reuse twelve previous MUSDB test excerpts for cheap paired screening (not a new holdout). Measure per-source best group and greedy factor-union SI-SDRi, projection gain, band mismatch, group count and discovery time. Oracle selection measures representational headroom, not blind identification. First run 47776470459 failed before decoding (FFmpeg missing); corrected with bundled decoder. No experimental result claimed until logs confirm.
+**Probe.** [Run 47776585485](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47776585485), experiment revision 47535824c5b44339614c3c7bfeb34b8883be8eba, worker pinned 3830951b680ef61da0676b3c324c2cc7ce8eaeff. Baseline actual worker versus 2x and 4x magnitude weighting for bins >=2kHz during fit and projection; undo weighting on W and renormalize with compensating H before grouping/rendering. For KL this is a weighted objective; initialization also changes, so not an isolated loss-only ablation. Rank16, same training frame selection, grouping and original-phase reconstruction. Reuse twelve previous MUSDB test excerpts for cheap paired screening (not a new holdout). Measure per-source best group and greedy factor-union SI-SDRi, projection gain, band mismatch, group count and discovery time. Oracle selection measures representational headroom, not blind identification. First run 47776470459 failed before decoding (FFmpeg missing); corrected with bundled decoder. The corrected workflow completed successfully. Results below.
 
 **Stopping rule.** Do not deploy on improved fit or extra high-frequency factors alone. Require a meaningful paired gain in drum recovery without substantial loss of bass/vocals/other, excess fragmentation, or cost. If neither weight helps, stop this branch rather than sweep more weights. If one helps, examine worst cases and independently validate on named full-recording stems before adoption. Manual/contextual refinement remains a separate opportunity. Musical roles and arrangement cues should supplement acoustic controls, not force one instrument into one group. No new telemetry or runtime dependency needed for this probe.
+
+| Metric, median across 12 songs | Current | 2x | 4x |
+|---|---:|---:|---:|
+| High-band squared model error ratio | .23524 | .22169 | .20870 |
+| Low-band squared model error ratio | .10169 | .10543 | .15217 |
+| Mid-band squared model error ratio | .19323 | .21010 | .23252 |
+| Best group drum SI-SDRi dB | 5.288 | 4.428 | 5.543 |
+| Greedy factor union drum SI-SDRi dB | 6.645 | 7.192 | 6.573 |
+| Best group bass SI-SDRi dB | .257 | .111 | .632 |
+| Best group other SI-SDRi dB | -1.401 | -1.501 | -1.968 |
+| Best group vocal SI-SDRi dB | .585 | -.673 | -.020 |
+| Group count | 9 | 10.5 | 10 |
+| Discovery time (runner ms) | 1043 | 1047 | 1044 |
+
+Paired median change in best drum group: 2x -.115dB, 4x -.106dB; both lose >1dB on 3 of 12 songs. Best vocal group paired median changes -.194 and -.830dB, >1dB losses on 5 and 6 songs respectively. Compare paired deltas rather than infer typical improvement from differences of medians. Best drum group's projected gain medians .596/.578/.623 (linear coefficient, not completeness). Neither intervention improves the typical usable drum group, though 2x improves the median oracle factor-union result modestly. No perceptual listening test or browser timing. **Decision: stop frequency weighting branch; retain existing unweighted engine.** A lower high-band modeling error did not translate to better useful separation and incurred costs elsewhere. Reopen only for a substantially different mechanism or independent evidence of a consequential source-specific benefit, not another arbitrary weighting sweep.
