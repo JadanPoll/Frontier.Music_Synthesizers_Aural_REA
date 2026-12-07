@@ -117,12 +117,12 @@ function fingerprint(W,H,T,k,hop){
  const periodic=clamp(best/Math.max(peakSum,EPS),0,1);
  return {root,cent,periodic,a,feature:[...harmonic,.5*duty/T,.5*variation/Math.max(1,T-1),.5*quantile(on,.9),.5*quantile(off,.9),.5*(1-periodic)]};
 }
-function completeLink(fp){
+function completeLink(fp,trace=null){
  let groups=fp.map((_,i)=>[i]),D=fp.map((a,i)=>fp.map((b,j)=>i===j?0:Math.max(0,1-cosine(a.feature,b.feature),Math.max(0,Math.abs(Math.log2(a.root/b.root))-1.5)*.2)));
  while(groups.length>1){let best=.1000001,bi=-1,bj=-1;for(let i=0;i<groups.length;i++)for(let j=i+1;j<groups.length;j++){
   let d=0;for(let a of groups[i])for(let b of groups[j])d=Math.max(d,D[a][b]);
   if(d<best){best=d;bi=i;bj=j;}
- }if(bi<0)break;groups[bi].push(...groups[bj]);groups.splice(bj,1);}
+ }if(bi<0)break;if(trace)trace.push({left:groups[bi].slice(),right:groups[bj].slice(),distance:best});groups[bi].push(...groups[bj]);groups.splice(bj,1);}
  return groups;
 }
 // Relationship evidence is independent of the acoustic grouping and naming.
@@ -223,8 +223,28 @@ function layerRelations(groups,fp,T,hop){
  return pairs;
 }
 
+// Decision evidence, not another separator. Reuse the exact fingerprints and
+// merge sequence; retain a bounded time profile rather than full W/H arrays.
+function factorDiagnostics(W,fp,groups,merges,hop,len){
+ const step=Math.max(.25,Math.ceil(len/SR/240*4)/4),n=Math.ceil(len/SR/step),hz=SR/N;
+ const rnd=x=>Number.isFinite(x)?+x.toFixed(5):null;
+ const energy=fp.map(p=>p.a.reduce((s,x)=>s+x*x,0)),ref=Math.max(EPS,...energy);
+ const factors=fp.map((p,k)=>{
+  let max=0;for(let f=0;f<F;f++)max=Math.max(max,W[f*K+k]);
+  let pow=0,low=0,high=0;const peaks=[];
+  for(let f=0;f<F;f++){const a=W[f*K+k],q=a*a;pow+=q;if(f*hz<180)low+=q;if(f*hz>=2000)high+=q;
+   if(f>0&&f<F-1&&a>=W[(f-1)*K+k]&&a>W[(f+1)*K+k]&&a>=max*.035)peaks.push([f*hz,rnd(a/Math.max(max,EPS))]);
+  }
+  const bins=new Float64Array(n);let peak=0;for(let t=0;t<p.a.length;t++){const i=Math.min(n-1,Math.floor(t*hop/SR/step));bins[i]=Math.max(bins[i],p.a[t]);peak=Math.max(peak,p.a[t]);}
+  return {id:k,group:groups.find(g=>g.members.includes(k)).id,rootHz:rnd(p.root),centroidHz:rnd(p.cent),periodicity:rnd(p.periodic),feature:p.feature.map(rnd),relativeActivationEnergy:rnd(energy[k]/ref),lowPower:rnd(low/Math.max(pow,EPS)),highPower:rnd(high/Math.max(pow,EPS)),peaks:peaks.sort((a,b)=>b[1]-a[1]).slice(0,10),activity:Array.from(bins,a=>rnd(a/Math.max(peak,EPS)))};
+ });
+ const pairs=[];
+ for(let i=0;i<fp.length;i++)for(let j=i+1;j<fp.length;j++){const a=fp[i],b=fp[j],shape=Math.max(0,1-cosine(a.feature,b.feature)),register=Math.max(0,Math.abs(Math.log2(a.root/b.root))-1.5)*.2;pairs.push([i,j,rnd(shape),rnd(register),rnd(Math.max(shape,register))]);}
+ return {schema:'aural.factor-decisions.v1',factorActivityStep:step,activityDefinition:'max activation per bin normalized to each factor peak; not acoustic dB',featureOrder:[...Array.from({length:12},(_,i)=>'harmonic'+(i+1)),'0.5*duty','0.5*variation','0.5*onsetP90','0.5*releaseP90','0.5*(1-periodicity)'],peakDefinition:'FFT bin Hz, magnitude relative to factor maximum',pairColumns:['factorA','factorB','shapeDistance','registerPenalty','distance'],threshold:.1000001,factors,pairs,merges:merges.map(m=>({...m,distance:rnd(m.distance)}))};
+}
+
 function buildGroups(W,H,T,hop,len){
- const fp=Array.from({length:K},(_,k)=>fingerprint(W,H,T,k,hop)),groups=completeLink(fp),step=Math.max(.25,Math.ceil((len/SR)/1200*4)/4),n=Math.ceil(len/SR/step),items=[];
+ const merges=[],fp=Array.from({length:K},(_,k)=>fingerprint(W,H,T,k,hop)),groups=completeLink(fp,merges),step=Math.max(.25,Math.ceil((len/SR)/1200*4)/4),n=Math.ceil(len/SR/step),items=[];
  for(let members of groups){
   let a=new Float64Array(T),energy=0,root=0,cent=0,weight=0;
   for(let k of members){let sum=0;for(let t=0;t<T;t++){a[t]+=fp[k].a[t];sum+=fp[k].a[t];}root+=fp[k].root*sum;cent+=fp[k].cent*sum;weight+=sum;}
@@ -245,7 +265,7 @@ function buildGroups(W,H,T,hop,len){
    overlap=Math.max(overlap,spectral*Math.max(0,cosine(q.activity,other.activity)));
   }q.overlap=overlap;
  }
- return {groups:items,relations:layerRelations(items,fp,T,hop)};
+ return {groups:items,relations:layerRelations(items,fp,T,hop),diagnostics:factorDiagnostics(W,fp,items,merges,hop,len)};
 }
 // Compact auditory landmarks; reuse mixture analysis, not a second separation pass.
 function navigationProfile(V,T,hop){
@@ -335,7 +355,7 @@ function discover(x){
  for(let t of Array.from({length:T},(_,i)=>i).sort((a,b)=>flux[b]-flux[a])){if(selected.size>=count)break;selected.add(t);}
  const times=[...selected].sort((a,b)=>a-b),L=times.length,small=new Float32Array(F*L);
  for(let f=0;f<F;f++)for(let t=0;t<L;t++)small[f*L+t]=V[f*T+times[t]];
- const W=fit(small,L),H=project(V,W,T),{groups,relations}=buildGroups(W,H,T,hop,x.length);
+ const W=fit(small,L),H=project(V,W,T),{groups,relations,diagnostics}=buildGroups(W,H,T,hop,x.length);
  // A magnitude-model mismatch is evidence of imperfect modeling, not proof
  // of extra instruments. Measure on sampled frames without claiming purity.
  let err=0,total=0;for(let t=0;t<T;t+=Math.max(1,Math.floor(T/200)))for(let f=0;f<F;f++){
@@ -345,7 +365,7 @@ function discover(x){
  layerLevels(V,W,H,T,hop,groups);
  // Reuse the existing spectrogram once; retain only compact chroma and attack cues.
  state={x,W,H,T,hop,groups,broad,nav:navigationProfile(V,T,hop)};progress('Grouping timbres',100);
- postMessage({kind:'ready',groups,relations,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
+ postMessage({kind:'ready',groups,relations,diagnostics,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
 }
 function render(id,from,duration,other=false){
  if(!state)throw Error('Layer analysis is not ready.');
