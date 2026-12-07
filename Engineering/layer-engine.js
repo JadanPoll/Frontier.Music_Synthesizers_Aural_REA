@@ -293,6 +293,32 @@ function phraseMatches(nav,at,duration=4){
  return {start,duration,matches};
 }
 
+// Shared acoustic level scale from the same soft masks used for audition.
+// V is globally normalized magnitude; ratios cancel that normalization.
+// Peak frame RMS proxy within each activity bin preserves attack landmarks;
+// local mean-square ratio is diagnostic, not an additive percentage.
+function layerLevels(V,W,H,T,hop,groups){
+ const n=groups[0].activity.length,step=groups[0].step,owner=new Int32Array(K),sum=new Float64Array(groups.length),mixPeak=new Float64Array(n),mixPower=new Float64Array(n),peaks=groups.map(()=>new Float64Array(n)),powers=groups.map(()=>new Float64Array(n));
+ groups.forEach((g,i)=>g.members.forEach(k=>owner[k]=i));
+ let ref=0;
+ for(let t=0;t<T;t++){
+  const b=Math.min(n-1,Math.floor(t*hop/SR/step)),frame=new Float64Array(groups.length);let mix=0;
+  for(let f=0;f<F;f++){
+   const v=V[f*T+t],p=v*v*(f===0||f===F-1?1:2);if(p<=0)continue;
+   mix+=p;sum.fill(0);let den=0;
+   for(let k=0;k<K;k++){const q=W[f*K+k]*H[k*T+t];sum[owner[k]]+=q;den+=q;}
+   if(den<=EPS)continue;
+   for(let g=0;g<groups.length;g++){const m=sum[g]/den;frame[g]+=p*m*m;}
+  }
+  mixPeak[b]=Math.max(mixPeak[b],mix);mixPower[b]+=mix;ref=Math.max(ref,mix);
+  for(let g=0;g<groups.length;g++){peaks[g][b]=Math.max(peaks[g][b],frame[g]);powers[g][b]+=frame[g];}
+ }
+ for(let i=0;i<groups.length;i++){
+  const g=groups[i];g.levelDb=Array.from(peaks[i],p=>+Math.max(-60,10*Math.log10(Math.max(1e-20,p)/Math.max(1e-20,ref))).toFixed(2));
+  g.localMixDb=Array.from(powers[i],(p,b)=>+Math.max(-60,10*Math.log10(Math.max(1e-20,p)/Math.max(1e-20,mixPower[b]))).toFixed(2));
+ }
+}
+
 function discover(x){
  const hop=Math.max(512,Math.ceil(x.length/2600)),T=Math.max(1,Math.ceil(x.length/hop)),V=new Float32Array(F*T),flux=new Float32Array(T),prev=new Float32Array(F);
  const broad={energy:new Float64Array(T),flat:new Float64Array(T),hi:new Float64Array(T),mx:0,step:hop/SR};
@@ -316,6 +342,7 @@ function discover(x){
   let q=0;for(let k=0;k<K;k++)q+=W[f*K+k]*H[k*T+t];let v=V[f*T+t];err+=Math.abs(v-q);total+=v;
  }
  exposureWindows(W,H,T,hop,groups,x.length);
+ layerLevels(V,W,H,T,hop,groups);
  // Reuse the existing spectrogram once; retain only compact chroma and attack cues.
  state={x,W,H,T,hop,groups,broad,nav:navigationProfile(V,T,hop)};progress('Grouping timbres',100);
  postMessage({kind:'ready',groups,relations,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
