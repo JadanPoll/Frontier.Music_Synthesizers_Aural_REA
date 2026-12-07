@@ -376,7 +376,7 @@ function saveGroupView(){
  return {result:layerResult,focus:layerFocus,selected:[...selectedLayers],labels:new Map(manualLabels),overrides:new Map(recOverrides),noteModel,recOpen,recScope,recStyle,recZoom,recAnchor,labelsMessage:layerLabelsMessage};
 }
 function restoreGroupView(saved){
- layerResult=saved.result;layerFocus=saved.focus;selectedLayers=new Set(saved.selected);manualLabels.clear();for(const [k,v] of saved.labels)manualLabels.set(k,v);recOverrides=new Map(saved.overrides);noteModel=saved.noteModel;recScope=saved.recScope;recStyle=saved.recStyle;recZoom=saved.recZoom;recAnchor=saved.recAnchor;layerLabelsMessage=saved.labelsMessage;notePending=false;recOpen=false;recMessage='';if(saved.recOpen||workspacePane==='notes'){openRecompose();if(saved.recScope==='-2'&&bpResult){recScope='-2';renderRecompose();}}else $('recomposePanel').hidden=true;
+ layerResult=saved.result;layerFocus=saved.focus;selectedLayers=new Set(saved.selected);manualLabels.clear();for(const [k,v] of saved.labels)manualLabels.set(k,v);recOverrides=new Map(saved.overrides);noteModel=saved.noteModel;recScope=saved.recScope;recStyle=saved.recStyle;recZoom=saved.recZoom;recAnchor=saved.recAnchor;layerLabelsMessage=saved.labelsMessage;notePending=false;recOpen=false;recMessage='';if(saved.recOpen||workspacePane==='notes'){openRecompose();recAnchor=saved.recAnchor;if(saved.recScope==='-2'&&bpResult)recScope='-2';renderRecompose();}else $('recomposePanel').hidden=true;
 }
 function switchGroupView(){
  if(!layerResult||!layerWorker||viewPending||layerExportPending)return;
@@ -384,7 +384,7 @@ function switchGroupView(){
  viewCache[layerView]=previous;viewPending={mode,previous,request,members,t};
  stopLayerPreview(false);stopPreview();audio.pause();setNativeTime(t);++noteRequest;++layerLabelRequest;layerLabelsBusy=false;layerResult=null;layerFocus=null;selectedLayers=new Set();noteModel=null;notePending=false;recOpen=false;$('recomposePanel').hidden=true;
  renderLayerPanel();renderGlobal();recordRunEvent('partition requested',{mode});
- try{layerWorker.postMessage({kind:'groupView',mode,request});}catch(e){viewPending=null;restoreGroupView(previous);layerLog('View change failed: '+e.message);renderLayerPanel();}
+ try{layerWorker.postMessage({kind:'groupView',mode,request});}catch(e){viewPending=null;restoreGroupView(previous);layerLog('View change failed: '+e.message);renderLayerPanel();renderGlobal();if(layerView==='groups')askLayerLabels();}
 }
 function finishGroupView(m){
  const job=viewPending;if(!job||job.request!==m.request)return;
@@ -402,7 +402,7 @@ $('factorView').onclick=switchGroupView;$('unionExport').onclick=()=>downloadLay
 function layerSummary(){
  const s=$('layerSummary'),b=$('layerControl'),f=$('factorView');f.hidden=!layerWorker||(!layerResult&&!viewPending);f.disabled=!!viewPending||!!layerExportPending;f.setAttribute('aria-pressed',String(layerView==='factors'));f.textContent=viewPending?'…':layerView==='factors'?'Groups':'Factors';$('unionExport').hidden=!layerResult||selectedLayers.size<2;$('unionExport').disabled=!!layerExportPending||!!viewPending;
  s.textContent=viewPending?'Changing view…':layerBusy?layerMessage:layerResult?layerResult.groups.length+(layerView==='factors'?' factors · approximate':' candidates · approximate')+(soundEnabled&&layerLabelsBusy?' · naming…':soundEnabled&&layerLabelsMessage?' · '+layerLabelsMessage:''):layerMessage;
- b.hidden=!!layerResult&&!!layerWorker||(!layerBusy&&!activeBytes);$('recomposeOpen').disabled=!layerResult||!layerWorker;$('notesWaiting').hidden=!!layerResult&&!!layerWorker;$('phraseFind').hidden=!layerResult||!layerWorker;$('rhythmToggle').hidden=!layerResult||!layerWorker;
+ b.hidden=!!viewPending||!!layerResult&&!!layerWorker||(!layerBusy&&!activeBytes);$('recomposeOpen').disabled=!layerResult||!layerWorker;$('notesWaiting').hidden=!!layerResult&&!!layerWorker;$('phraseFind').hidden=!layerResult||!layerWorker;$('rhythmToggle').hidden=!layerResult||!layerWorker;
  b.textContent=layerBusy?'Cancel':'Find layers';
  $('layerDiagnostics').textContent=(layerResult?JSON.stringify(layerResult.meta):layerMessage||'Layer discovery not started.')+(layerLabelsMessage?' · '+layerLabelsMessage:'');
 }
@@ -924,7 +924,7 @@ async function startLayers(id,bytes,decoded=null){
     recordRunEvent('worker error',{operation:m.operation,request:m.request,message:m.message});
     if(m.operation==='analyze'){layerBusy=false;layerLog('Layer discovery unavailable: '+m.message);destroyLayerWorker();renderLayerPanel();}
     else if((m.operation==='navigation'&&m.request===navRequest)||(m.operation==='phrases'&&m.request===phraseRequest)){navPending=false;phrasePending=false;navError='Discovery unavailable: '+m.message;renderNavigation();}
-    else if(m.operation==='groupView'&&m.request===viewPending?.request){const prev=viewPending.previous;viewPending=null;restoreGroupView(prev);layerLog('View change failed: '+m.message);renderLayerPanel();}
+    else if(m.operation==='groupView'&&m.request===viewPending?.request){const prev=viewPending.previous;viewPending=null;restoreGroupView(prev);layerLog('View change failed: '+m.message);renderLayerPanel();renderGlobal();if(layerView==='groups')askLayerLabels();}
     else if(m.operation==='layerExport'&&m.request===layerExportPending?.request){layerExportPending=null;showLayerExport('WAV export failed: '+m.message);renderLayerButtons();}
     else if(m.operation==='paletteSample'&&m.request===previewGeneration){stopPreview();trayStatus('Sound sample unavailable: '+m.message);}
     else if(m.operation==='notes'&&m.request===noteRequest){notePending=false;recMessage='Note recovery unavailable: '+m.message;renderRecomposeControls();}
