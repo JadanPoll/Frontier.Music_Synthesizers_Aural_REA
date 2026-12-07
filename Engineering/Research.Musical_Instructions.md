@@ -1,0 +1,91 @@
+# Musical instructions: transcription, rhythm and motif recovery
+
+## Research goal and stopping tree (REM-01/02/03/06)
+
+Recover an intermediate representation that supports frequent downstream manipulation: MIDI, recomposition, patch learning and navigating transformed musical ideas. This is research, not an automatic mandate to replace the existing viewer. Prefer a working existing model, test complementary failure taxonomies, and stop when the remaining uncertainty does not justify more machinery.
+
+## A. Pitch and note timing: actual Basic Pitch versus actual layer engine
+
+[Basic Pitch](https://github.com/spotify/basic-pitch) 0.4.0 Python/TFLite, CPU, Python 3.10; [browser sibling](https://github.com/spotify/basic-pitch-ts). [Experiment run 47744921584](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47744921584), experiment branch commit 17087d00ed1b7c104e6996e36f83f5ac8b301564; production pinned at 018073e684ba7ae6a7cadc7b596cb03e95d7eb8b. FluidR3_GM sampled audio, 16 kHz mono, 6 nine-second simple mixtures and 6 twelve-second arrangements with independent bass, triadic chords and syncopated melody, five of latter with sampled drums. Quiet melody and balanced cases. 480 known unique pitch/onset events. Actual JS discover/transcribe/render in Node, actual model prediction on mixture, layers and clean stems. Same-pitch detections within 75ms deduplicated for global event metrics; maximum one-to-one pitch/exact MIDI and onset <=75ms matches. Source evaluation uses best layer per true source by SI-SDR, only for evaluation. Offset error is not part of match condition. Audio source notes are generated known events, not a general music dataset.
+
+| Architecture | Matched | Predicted | Precision | Recall | F1 |
+|---|---:|---:|---:|---:|---:|
+| Current factors | 244 | 808 | .302 | .508 | .379 |
+| Basic Pitch mixture | 323 | 754 | .428 | .673 | .524 |
+| Basic Pitch all layers | 404 | 1907 | .212 | .842 | .339 |
+| Layer BP with mix agreement | 371 | 1146 | .324 | .773 | .456 |
+| Layer BP with factor agreement | 269 | 700 | .384 | .560 | .456 |
+| Mix plus factor-supported layer notes | 363 | 1091 | .333 | .756 | .462 |
+| Basic Pitch clean stems (oracle) | 404 | 915 | .442 | .842 | .579 |
+
+For mixture BP matched onset MAE 16.8ms vs factor 24.4ms, offset MAE 240.7ms vs 191.6ms. Clean-stem BP still generates many extra events; source separation is not the only failure. Approximate layer masks may distribute same note energy among multiple groups or emphasize overtones; independent inference multiplies candidates. Evidence supports global note inference over per-group inference, not unique causation of every false note.
+
+Known best-source-group factor note F1 .307, layer BP .276, layer BP with mix agreement .303. Real excerpts (first 32s, both Database files) counts: Ice Sewer 142 dedup factor, 97 mix BP, 779 layer BP; Christmas Day 333, 403, 899. No reference note labels, so counts are warning not accuracy evidence. Warm inference ~0.19–0.27s for 9–12s mixture, .66–.67s for 32s mix; layer inference 3.30–5.85s for 32s, first call 10.78s including initialization/JIT. Not Safari performance.
+
+## B. Decode once, challenge note admission, then attribute
+
+[Experiment run 47745448517](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47745448517), branch commit 8c7c2d7dcde56432579b68de55927df7bec8f352 (see run for exact workflow revision). Reuse the same model outputs for 25 decoder variants: onset threshold .4/.6/.75, frame .3/.45, duration 80/160ms, melodia trick on/off, plus default .5/.3/128/on. Also test three octave/harmonic suppression ratios and factor agreement. No repeated inference per decoder. Six folds keep balance/quiet variants of each arrangement family together; select best F1 on remaining families.
+
+| Decoder | Matched | Predicted | F1 |
+|---|---:|---:|---:|
+| Default | 323 | 754 | .524 |
+| .6/.3/80/on | 369 | 750 | .600 |
+| .6/.3/80/off | 333 | 523 | .664 |
+| .6/.45/80/off | 311 | 427 | .686 |
+| .6/.45/160/off | 281 | 372 | .660 |
+| Held-out family threshold choice | 302 | 438 | .658 |
+| Default + octave suppression .70 | 313 | 705 | .528 |
+| Default + factor agreement | 231 | 406 | .521 |
+
+The best tested decoder trades 12 matched notes for 327 fewer predictions than default. Disabling melodia trick and tightening frame/onset evidence rejects many weak candidates, but may also omit legitimate sustained or weak notes. Shorter minimum duration allows brief notes to remain while stronger evidence constrains admission. Blanket octave suppression has negligible benefit at best; real octave doubling is a relevant negative case. The strong aggregate result is bounded by one sampled bank and arrangement taxonomy. On real excerpts, .6/.45/80/off reduces Ice Sewer 97 -> 19 and Christmas Day 403 -> 83; absence of ground truth means a universal strict default is premature. Keep decoding as a cheap adjustable stage, not repeated model calls.
+
+Attribution experiment: use correct default mixture matches only (323), oracle best group per original stem based on whole-source SI-SDR, then score rendered layer STFT near each note's first six harmonics, weighted 1/sqrt(h); compare strongest fundamental only, harmonic energy multiplied by factor-event support (.25 or 1), and fundamental with support. Agreement counts 177,158,177,164 respectively. Oracle group mapping itself is not unique in several mixtures. This is agreement with best-source group, not validated physical identity. No support for hard assignment based on these rules. Better representation may be global events with ambiguous/independent layer evidence. The key explanatory bridge: recognition requires knowing a note exists; attribution requires independently resolving who played it. These are separate contracts.
+
+## C. Percussion and rhythmic constituent recovery
+
+Existing reference implementation: [librosa median-filter HPSS](https://librosa.org/doc/main/api/generated/librosa.decompose.hpss.html) (Fitzgerald 2010). Native local matrix using TimGM6mb via FluidSynth, four independent sampled bass/chord/melody arrangements at beat periods .50,.42,.60,.46s; 32 drum times each, sampled kick 36, snare 38, closed/open hat 42/46; level RMS 0,.012,.03,.065 against 3 pitched stems each RMS .07. Evaluate unique drum times (not drum class or overlapping hits), one-to-one onset match within 75ms. Compare existing broadband gate reimplementation (SciPy STFT scaling differs from production FFT, not bit-identical), multiband log spectral flux (30–200,200–1800,1800–7500 Hz; normalize each band by 95th percentile; max across bands, threshold 1.0 or .65, min gap 80ms), median HPSS mask (17 time/frequency frames, power2) followed by same flux.
+
+| Method | Aligned drums hits/384 | Aligned predictions | Shifted drums hits/384 | Shifted predictions | Drum-free predictions (4 controls) |
+|---|---:|---:|---:|---:|---:|
+| Broadband gate proxy | 59 | 59 | 69 | 69 | 0 |
+| Flux 1.0 | 369 | 398 | 277 | 540 | 155 |
+| HPSS + flux 1.0 | 381 | 529 | 293 | 618 | 191 |
+| Flux .65 | 384 | 613 | 303 | 656 | 219 |
+
+Shift each drum by +120/-85/+75ms cyclically to break accidental onset co-occurrence. Initial high apparent recall is confounded by pitched onsets on grid. HPSS exposes transient energy but does not uniquely identify percussion, including struck pitched instruments.
+
+Follow-up on shifted arrangements: examine positive power novelty after minus before each flux .65 candidate (1024 FFT, 160 hop, four frames after vs prior local mean). High-frequency innovation 1700–7500Hz: strict flatness>.16 and high fraction>.08; relaxed .09/.04. Optional low impulse rule: novelty energy below 180Hz >.55 of total and low-band early/tail energy ratio >3.5. Results:
+
+| Rule | Hit | Predicted | F1 | Drum-free predictions |
+|---|---:|---:|---:|---:|
+| Strict novelty | 79 | 80 | .341 | 1 |
+| Strict + low | 103 | 104 | .422 | 1 |
+| Relaxed novelty | 163 | 180 | .578 | 9 |
+| Relaxed + low | 167 | 184 | .588 | 9 |
+
+A frequency-rich transient and rapid low-frequency decay are complementary evidence. Relaxed novelty recovers more true drum times than the conservative broadband proxy with some false positives. The extra low-impulse rule has small marginal gain in the relaxed condition; no reason to add it unconditionally. Quiet hits remain difficult (20/128 at lowest level for relaxed+low). Never infer drum class from these gates. General onsets may be useful as rhythmic navigation even when not percussion. No automatic noise-MIDI substitution or new deployment gate on this evidence. Beat/tempo, metrical interpretation, and class-specific drum recovery remain separate problems.
+
+## D. Transformed passage recognition without exact MIDI
+
+Related literature: Müller and Clausen, Transposition-Invariant Self-Similarity Matrices (ISMIR 2007). Practical goal: find similar ideas under transposition, different tempo, different timbre, local rhythmic variation and ornamentation, even when transcription is unreliable.
+
+Local native audio experiment: 12 distinct eight-note tonal motifs with diverse interval/rhythmic contours, TimGM6mb sampled sounds; reference programs piano/guitar/flute/organ, alternate trumpet/electric keys/violin/saw. 6 positive transformations per motif (transpose +5, tempo .28->.39s unit, different instrument, combined -3 semitones + slower + instrument + bass, added grace notes + transposition, nonuniform note duration change); 4 negatives (reverse, shuffled same pitch set, distinct motif, transformed distinct motif), 120 pairs. Chroma: Hann 2048 FFT/hop320 at 16kHz, log-interpolated local spectral peaks >7.5% max, weight magnitude^1.3/sqrt(f), map to nearest pitch class, L2 normalize frames. Compare fixed time ordered chroma, mean chroma cosine, resample 48 frames, best single circular shift across full resampled sequence, bounded DTW (top3 shifts, +/-8 frames, .17 horizontal/vertical step penalty). AUC on all pairs and within-query ranking:
+
+| Method | AUC | Within-query correct ranking |
+|---|---:|---:|
+| Fixed | .395 | .396 |
+| Global chroma | .478 | .486 |
+| Duration-normalized | .538 | .538 |
+| + consistent transposition | .995 | .997 |
+| + bounded local warping | .999 | 1.000 |
+
+Transposition, temporal scale and order are separate constituent operations. Global chroma confuses reordered same-note phrases, whereas one consistent chroma rotation preserves ordered harmonic evolution. Warping raises rhythm-change mean positive score .657->.900; other improvements tiny. These are known-segment bounds and a small designed taxonomy; not general motif recognition accuracy. Chroma conflates octave and simultaneous notes. A similar chord progression is not proof of the same melody.
+
+Real audio validation: 14 fixed four-second excerpts from Ice Sewer at 0,4,8,12,20,28,36,48,60,72,80,92,100,112s. ffmpeg asetrate/aresample/atempo create 3 variants per query (+5 semitones same length, 1.33x speed same pitch, -3 semitones and .78x speed). Retrieve exact original source among 14 known windows. Top1: fixed 9/42, global chroma 14/42, resampled 15/42, resampled+shift 33/42, DTW 33/42. Top3 best 39/42. Independently search continuous full track at .20s start steps, 32 resampled points, scale candidates .70,.80,.90,1,1.12,1.25,1.4,1.55; 12 shifts and distinct nonoverlapping top5 candidates (starts separated >.7 min window duration). Exact-source criterion start +/- .4s and length +/- .65s. Top1 21/42, top3 26/42, top5 29/42. Some retrieved alternatives may be genuinely related passages; exact source is a stricter criterion. Duration/start search is materially harder than known-window comparison. Short repetitive passages can match by chance, so return navigable candidates, not a classification. For the real first 4s query, fixed chroma ranks 4,20,52,36,16s; shift allows 8s (.891) and 24s (.805) among top5, plausible changed harmonic material but not verified melody identity.
+
+## Decisions
+
+1. Best next deployment candidate: optional global Basic Pitch notes with separate evidence/decoder controls, only after assessing browser inference and real excerpt usefulness. Do not replace factor-based per-layer MIDI or assign every note to a single source automatically.
+2. Rhythm: preserve distinction between general rhythmic attacks and likely percussion. The novelty results motivate a targeted later on-demand pulse cue; they do not justify generating extra MIDI noise hits automatically.
+3. Motifs: strong evidence for economical ordered chroma, global transposition, duration normalization. Local warping is useful for altered note timing but not clearly needed for real source retrieval. A lightweight optional related-passage search is a compelling candidate; actual sliding-search accuracy and false matches bound the claim.
+4. Stop additional broad parameter grids. Research-only changes; no production viewer or layer-engine changes in these audits.
