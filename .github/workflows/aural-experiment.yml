@@ -1,4 +1,4 @@
-name: Harmonic percussive residual oracle
+name: Real piece constituent manipulation flow
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -8,78 +8,48 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      OPENBLAS_NUM_THREADS: 1
-      OMP_NUM_THREADS: 1
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 3830951b680ef61da0676b3c324c2cc7ce8eaeff
+          ref: 71a0aa90c7f8dc89ca7920eab1c512e63e3f4b55
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - name: Compare HPR components and drum-free controls
+      - name: Exercise actual production worker on three complete pieces
         run: |
-          python -m pip install -q 'numpy<2' scipy imageio-ffmpeg
+          python -m pip install -q imageio-ffmpeg
           mkdir -p "$RUNNER_TEMP/bin"
           ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
           export PATH="$RUNNER_TEMP/bin:$PATH"
-          echo '[]' > cases.json
-          curl -fL --retry 2 -o musdb.zip https://github.com/sigsep/sigsep-mus-db/releases/download/v0.4.0/MUSDB18-7-STEMS.zip
-          echo 'dc2bdfac5b46ce742bd60009866758a5  musdb.zip' | md5sum -c -
-          cat > real.py <<'PY'
-          import pathlib,subprocess,json,zipfile,numpy as np
-          with zipfile.ZipFile('musdb.zip') as z:
-           files=sorted(n for n in z.namelist() if '/test/' in '/'+n and n.endswith('.stem.mp4'))
-           assert len(files)>=12, (len(files),z.namelist()[:10])
-           # Systematic sampling across the test split, not results-selected.
-           chosen=[files[i] for i in np.linspace(0,len(files)-1,12,dtype=int)]
-           cases=json.load(open('cases.json'))
-           for i,name in enumerate(chosen):
-            p=pathlib.Path(z.extract(name,'musdb'));a=[]
-            for k in range(5):
-             y=subprocess.check_output(['ffmpeg','-v','error','-i',str(p),'-map',f'0:a:{k}','-ac','1','-ar','16000','-f','f32le','-'])
-             a.append(np.frombuffer(y,dtype='<f4'))
-            n=min(map(len,a));a=np.array([v[:n] for v in a]);key=f'mus-{i:02d}'
-            # Use sum of reference stems to avoid independent AAC mixture encode mismatch.
-            a[1:].sum(0).astype('float32').tofile(key+'.f32')
-            np.save(key+'-drums.npy',a[1]);np.save(key+'-stems.npy',a[2:])
-            cases.append(dict(name=key,kind='known',title=p.name,duration=n/16000))
-            print('MUS_SOURCE',key,p.name,n, 'mix_mismatch',float(np.linalg.norm(a[0]-a[1:].sum(0))/max(1e-9,np.linalg.norm(a[0]))),flush=True)
-           json.dump(cases,open('cases.json','w'))
+          cat > prepare.py <<'PY'
+          import pathlib,subprocess,json
+          names=['EastWing_v2.mp3','Ice_Sewer_v3.mp3','Christmas Day.mp3'];cases=[]
+          for i,n in enumerate(names):
+           p=pathlib.Path('Database')/n
+           if not p.exists():raise FileNotFoundError(p)
+           key=f'piece-{i}';a=subprocess.check_output(['ffmpeg','-v','error','-i',str(p),'-ac','1','-ar','16000','-f','f32le','-'])
+           pathlib.Path(key+'.f32').write_bytes(a);cases.append(dict(name=key,at=[24,32,32][i]))
+          json.dump(cases,open('cases.json','w'))
           PY
-          python -u real.py
-          cat > hpr.py <<'PY'
-          import json,numpy as np
-          from scipy.signal import stft,istft
-          from scipy.ndimage import median_filter
-          E=1e-12; sr=16000
-          def sis(y,z):
-           p=(y@z)**2/(z@z+E);return 10*np.log10((p+E)/max(E,y@y-p))
-          def db(x):return 10*np.log10(max(E,x))
-          def split(x,margin):
-           f,t,Z=stft(x,sr,nperseg=1024,noverlap=864)
-           A=abs(Z);h=median_filter(A,size=(1,31));p=median_filter(A,size=(17,1))
-           mh=h*h/(h*h+(margin*p)**2+E);mp=p*p/(p*p+(margin*h)**2+E);mr=np.maximum(0,1-mh-mp)
-           def render(m):return istft(Z*m,sr,nperseg=1024,noverlap=864)[1][:len(x)]
-           return [render(m) for m in [mh,mp,mr]]
-          rows=[]
-          for c in json.load(open('cases.json')):
-           n=c['name'];D=np.load(n+'-drums.npy').astype(float);O=np.load(n+'-stems.npy').astype(float);S=np.vstack([D,O]);x=S.sum(0);pitched=O.sum(0)
-           for beta in [1,2,3]:
-            H,P,R=split(x,beta);_,neg,_=split(pitched,beta)
-            rec={'case':n,'margin':beta,'reconstruction':float(np.linalg.norm(H+P+R-x)/(np.linalg.norm(x)+E)),'drumFreeOutputDb':db((neg@neg)/(pitched@pitched+E)),'methods':{}}
-            for label,y in [('P',P),('P+R',P+R),('H',H)]:
-             a=np.linalg.lstsq(S.T,y,rcond=None)[0];e=a*a*np.sum(S*S,axis=1)
-             rec['methods'][label]=[float(sis(y,D)-sis(x,D)),float(a[0]),db((e[0]+E)/(sum(e[1:])+E)),float(sis(y,pitched)-sis(x,pitched))]
-            rows.append(rec)
-          for beta in [1,2,3]:
-           a=[r for r in rows if r['margin']==beta]
-           print('SUMMARY',beta,json.dumps({'reconstructionMax':max(r['reconstruction'] for r in a),'drumFreeOutputDb':float(np.median([r['drumFreeOutputDb'] for r in a])),'methods':{k:np.median([r['methods'][k] for r in a],axis=0).tolist() for k in ['P','P+R','H']}}),flush=True)
-          for beta in [2,3]:
-           a=[r for r in rows if r['margin']==beta];b=[r for r in rows if r['margin']==1];print('PAIRED',beta,json.dumps({k:np.median([r['methods'][k][0]-q['methods'][k][0] for r,q in zip(a,b)]).item() for k in ['P','P+R']}),flush=True)
-          for r in rows:print('CASE',json.dumps(r),flush=True)
-          
-          PY
-          python -u hpr.py
+          python prepare.py
+          cat > flow.cjs <<'JS'
+          const fs=require('fs'),src=fs.readFileSync('Engineering/layer-engine.js','utf8');
+          for(const c of JSON.parse(fs.readFileSync('cases.json'))){
+           const bytes=fs.readFileSync(c.name+'.f32'),x=new Float32Array(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength)),msgs=[],q=[],f=new Function('postMessage','setTimeout','let onmessage;\n'+src+'\nreturn {onmessage,render,transcribe,getState:()=>state};')(m=>{if(m.kind!=='progress')msgs.push(m)},fn=>q.push(fn));
+           const send=data=>f.onmessage({data});send({kind:'analyze',samples:x});const st=f.getState(),original=st.groups,W=st.W,H=st.H,at=c.at,duration=Math.min(8,x.length/16000-at),target=original.reduce((a,b)=>a.members.length>=b.members.length?a:b),base=f.render(target.id,at,duration),start=Date.now();
+           send({kind:'groupView',mode:'factors',request:1});const first=msgs.at(-1);if(first.kind!=='groupView')throw Error(JSON.stringify(first));const ids=first.groups.filter(g=>target.members.includes(g.factor)).map(g=>g.id),other=first.groups.find(g=>!target.members.includes(g.factor));const y=f.render(ids,at,duration);
+           let err=0,den=0;for(let i=0;i<base.length;i++){err+=(base[i]-y[i])**2;den+=base[i]**2;}
+           const rel=Math.sqrt(err/Math.max(den,1e-20));if(rel>1e-5||st.W!==W||st.H!==H||first.groups.length!==16)throw Error('factor union mismatch');
+           // Test actual selected-factor note recovery and palette synthesis.
+           const notes=f.transcribe(),events=notes.tracks.filter(t=>ids.includes(t.id)).flatMap(t=>t.events);
+           if(!notes.tracks.filter(t=>t.id>=0).every(t=>t.templates.length===1))throw Error('factor notes not scoped');
+           // Full-length export of a cross-group union; same waveform as direct rendering.
+           const union=other?[...ids,other.id]:ids,raw=f.render(union,0,x.length/16000);
+           send({kind:'layerExport',id:union[0],ids:union,request:2});while(q.length)q.shift()();const exp=msgs.find(m=>m.kind==='layerExport'&&m.request===2);if(!exp||exp.samples.length!==raw.length)throw Error('missing union export');let max=0;for(let i=0;i<raw.length;i++)max=Math.max(max,Math.abs(exp.samples[i]-raw[i]));if(max>1e-5)throw Error('export mismatch');
+           send({kind:'groupView',mode:'groups',request:3});const restored=f.render(target.id,at,duration);if(restored.some((v,i)=>v!==base[i])||st.groups!==original)throw Error('original not restored');
+           const t=Date.now();send({kind:'groupView',mode:'factors',request:4});const cached=Date.now()-t;
+           console.log('REAL_FLOW',JSON.stringify({piece:c.name,seconds:x.length/16000,originalGroups:original.length,splitMembers:target.members.length,firstViewMs:first.meta.viewBuildMs,cacheSwitchMs:cached,relativeError:rel,unionExportMaxError:max,selectedNoteEvents:events.length,originalRestored:true,sameDictionary:true}));
+          }
+          JS
+          node flow.cjs
