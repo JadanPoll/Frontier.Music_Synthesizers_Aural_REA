@@ -80,3 +80,26 @@ RSM method trace: [RSM-01.01/01.04] separate model and certificate; [RSM-06.03] 
 | Discovery time (runner ms) | 1043 | 1047 | 1044 |
 
 Paired median change in best drum group: 2x -.115dB, 4x -.106dB; both lose >1dB on 3 of 12 songs. Best vocal group paired median changes -.194 and -.830dB, >1dB losses on 5 and 6 songs respectively. Compare paired deltas rather than infer typical improvement from differences of medians. Best drum group's projected gain medians .596/.578/.623 (linear coefficient, not completeness). Neither intervention improves the typical usable drum group, though 2x improves the median oracle factor-union result modestly. No perceptual listening test or browser timing. **Decision: stop frequency weighting branch; retain existing unweighted engine.** A lower high-band modeling error did not translate to better useful separation and incurred costs elsewhere. Reopen only for a substantially different mechanism or independent evidence of a consequential source-specific benefit, not another arbitrary weighting sweep.
+
+
+## C-SEP-06 — harmonic/percussive/residual is an acoustic view, not a source oracle
+
+**Q.** Does a third ambiguous component make harmonic/percussive separation a reliable upstream instrument separator? [Driedger, Müller, Disch (ISMIR 2014)](https://audiolabs-erlangen.de/resources/2014-ISMIR-ExtHPSep/) supplies a useful three-component representation. Pitched attacks and resonating drums are counterexamples to identifying vertical/horizontal ridges with instrument classes.
+
+**Probe:** [completed run 47778369776](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47778369776), revision ee4be95d0210137d92c2fc90b29cf9ab28957c31. Same 12 MUSDB excerpts, 16k mono reference sums, no NMF change. SciPy Hann STFT1024/hop160, median filters 31 temporal frames and 17 frequency bins. Soft masks H=h²/(h²+(beta*p)²+eps), P=p²/(p²+(beta*h)²+eps), R=max(0,1-H-P); margins 1,2,3. Reconstruct with original phase. Joint least-squares projection onto all four true stems measures drum gain and drum/other projected power; unmodeled residual excluded. For drum-free controls repeat extraction after removing the reference drums from each mixture. Medians:
+
+| Metric | beta=1 | beta=2 | beta=3 |
+|---|---:|---:|---:|
+| P drum SI-SDRi dB | 2.950 | 2.737 | 2.256 |
+| P projected drum amplitude gain | .520 | .283 | .178 |
+| P projected drum/non-drum power ratio dB | .151 | 2.175 | 3.511 |
+| P+R drum SI-SDRi dB | 2.950 | 2.342 | 1.633 |
+| P+R projected drum amplitude gain | .520 | .739 | .828 |
+| Drum-free P output/input power dB | -10.420 | -15.535 | -19.849 |
+| H pitched aggregate SI-SDRi dB | .196 | -1.540 | -2.954 |
+
+Paired median P SI-SDRi change vs beta1 -.385/ -1.123dB. H+P+R waveform reconstruction relative L2 error <2.1e-16 (floating-point precision); components partition audio, not physical sources. Stricter margins suppress non-drum transients and improve projected purity but lose substantial drum amplitude and lower waveform recovery. Returning R restores drum gain but also pitched leakage. H alone also worsens the recovery of the non-drum aggregate at stricter margins. Drum-free output is not silence. No listening evaluation, no pre-NMF integration test, no score-based phantom-note evaluation, and reuse of earlier excerpt population is not new independent validation.
+
+**Decision:** do not make HPR a mandatory upstream split or claim a clean drum source. It remains a candidate complementary audition/attack view if it demonstrates added musical insight over existing selection, with ambiguity retained. Prioritize constituent recombination and testing note-level hit-vs-pitch hypotheses on aligned reference events. A higher purity metric cannot substitute for retention. No production change. The claim that high-band model mismatch identifies lost percussion is not supported by this probe or ratio-mask mechanics.
+
+**Related research:** [source-filter clustering (Spiertz/Gnann 2009)](https://www.dafx.de/paper-archive/details/yeYsmT4-Sx6YsAb37OUJgg) is a candidate timbre representation, not a musical-role classifier; our fingerprint already uses pitch-relative harmonic features and aggregate temporal statistics. [YAMNet frontend](https://github.com/tensorflow/models/blob/master/research/audioset/yamnet/README.md) uses 125–7500Hz Mel range: low fundamental visibility is limited, but that alone does not causally explain naming failure (upper harmonics and domain shift remain). Do not raise pitches or retune classification based solely on sub-125Hz energy. [Christmas Day C-XMAS-03](../CaseStudies/Christmas_Day.md) establishes existing relation exposure independently of hierarchical attachment. Retain the distinction.
