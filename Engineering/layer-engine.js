@@ -492,6 +492,7 @@ onmessage=e=>{
   else if(m.kind==='preview'){const samples=render(m.id,m.start,m.duration,m.other);postMessage({kind:'preview',request:m.request,id:m.id,start:m.start,other:m.other,samples},[samples.buffer]);}
   else if(m.kind==='notes'){postMessage({kind:'notes',request:m.request,...transcribe()});}
   else if(m.kind==='synthesize'){const p=synthesize(m.tracks,m.start,m.duration);postMessage({kind:'synthesize',request:m.request,start:m.start,count:p.count,samples:p.samples},[p.samples.buffer]);}
+  else if(m.kind==='recReference'){if(!state)throw Error('Layer analysis is not ready.');const samples=m.id===null?state.x.slice(Math.floor(m.start*SR),Math.ceil((m.start+m.duration)*SR)):render(m.id,m.start,m.duration);postMessage({kind:'synthesize',reference:true,request:m.request,start:m.start,samples},[samples.buffer]);}
   else if(m.kind==='compare'){const c=comparePassages(m.a,m.b,m.duration);postMessage({kind:'compare',request:m.request,...c},c.clips.map(q=>q.buffer));}
   else if(m.kind==='labels'){
    if(!state)throw Error('Layer analysis is not ready.');
