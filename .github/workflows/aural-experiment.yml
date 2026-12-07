@@ -1,4 +1,4 @@
-name: Arrangement-anchor blinded retest and waveform audit
+name: Ice Sewer negative-anchor mechanism probe
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -6,105 +6,92 @@ on:
 permissions:
   contents: read
 jobs:
-  compare:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
+    env:
+      OPENBLAS_NUM_THREADS: 1
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 83ddd9fedc70fdb286d1ba1bbed7fb85058960d0
-      - name: Decode recordings and run actual worker
+      - name: Measure reference remixes and actual arrangement-conditioned extraction
         run: |
-          python -m pip install -q imageio-ffmpeg
+          python -m pip install -q numpy scipy imageio-ffmpeg
           python - <<'PY'
-          import subprocess,pathlib,imageio_ffmpeg
-          for i,n in enumerate(['EastWing_v2.mp3','Ice_Sewer_v3.mp3','Christmas Day.mp3']):
-           pathlib.Path(f'piece-{i}.f32').write_bytes(subprocess.check_output([imageio_ffmpeg.get_ffmpeg_exe(),'-v','error','-i','Database/'+n,'-ac','1','-ar','16000','-f','f32le','-']))
-          PY
-          cat > audit.cjs <<'JS'
-          const fs=require('fs'),src=fs.readFileSync('Engineering/layer-engine.js','utf8');
-          const cases=[
-           {name:'EastWing',file:'piece-0.f32',positive:[[12,24],[57,69]],negative:[[1,9],[38,45],[74,88]],target:'dense-section additions',at:24},
-           {name:'Ice_Sewer',file:'piece-1.f32',positive:[[17,23],[37,62]],negative:[[1,15]],target:'drum-section additions',at:24},
-           {name:'Christmas_Day',file:'piece-2.f32',positive:[[117,129]],negative:[],target:'exposed outro sound',at:24}
-          ];
-          function wav(x,sr=16000){const b=Buffer.alloc(44+x.length*2);b.write('RIFF');b.writeUInt32LE(b.length-8,4);b.write('WAVEfmt ',8);b.writeUInt32LE(16,16);b.writeUInt16LE(1,20);b.writeUInt16LE(1,22);b.writeUInt32LE(sr,24);b.writeUInt32LE(sr*2,28);b.writeUInt16LE(2,32);b.writeUInt16LE(16,34);b.write('data',36);b.writeUInt32LE(x.length*2,40);for(let i=0;i<x.length;i++)b.writeInt16LE(Math.round(Math.max(-1,Math.min(1,x[i]))*32767),44+i*2);return b;}
-          function rms(x){let s=0;for(const v of x)s+=v*v;return Math.sqrt(s/x.length);}
-          fs.mkdirSync('auditions',{recursive:true});const manifests=[];
-          for(const c of cases){
-           const b=fs.readFileSync(c.file),x=new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength)),msgs=[];
-           const f=new Function('postMessage','let onmessage;\n'+src+'\nreturn {onmessage,render,getState:()=>state};')(m=>{if(m.kind!=='progress')msgs.push(m)});
-           const send=data=>f.onmessage({data});send({kind:'analyze',samples:x});const st=f.getState();if(!st)throw Error('analysis failed '+JSON.stringify(msgs.at(-1)));
-           const groups=st.groups, {W,H,T,hop}=st,K=16,F=W.length/K;
-           // Scale-invariant modeled magnitude power proxy (not physical source energy).
-           const norms=Array.from({length:K},(_,k)=>{let z=0;for(let j=0;j<F;j++)z+=W[j*K+k]**2;return z;});
-           function power(k,windows){let z=0,n=0;for(let t=0;t<T;t++){const s=t*hop/16000;if(windows.some(([a,b])=>s>=a&&s<b)){z+=norms[k]*H[k*T+t]**2;n++;}}return n?z/n:0;}
-           const whole=Array.from({length:K},(_,k)=>power(k,[[0,x.length/16000]])),floor=Math.max(...whole)*1e-8;
-           const rows=whole.map((all,k)=>{const p=power(k,c.positive),n=power(k,c.negative),q=power(k,[[24,36]]);return {k,all,p,n,q,contrast:10*Math.log10((p+floor)/((c.negative.length?n:all)+floor)),anchorShare:p/(all+floor)}});
-           // Restrict to factors contributing appreciably in the test passage; use its power only as an audibility eligibility gate, not a label.
-           const eligible=rows.filter(r=>r.q>=Math.max(...rows.map(r=>r.q))*.005);
-           const ranked=eligible.sort((a,b)=>b.contrast-a.contrast),selected=ranked.slice(0,4).map(r=>r.k);
-           const gp=groups.map(g=>{let p=0,n=0,all=0;for(const k of g.members){p+=rows[k].p;n+=rows[k].n;all+=rows[k].all;}return {id:g.id, members:g.members,score:10*Math.log10((p+floor)/((c.negative.length?n:all)+floor))};});
-           const base=c.name==='EastWing'?gp.reduce((a,b)=>a.members.length>=b.members.length?a:b):gp.sort((a,b)=>b.score-a.score)[0];
-           const from=c.at,dur=12,baseline=f.render(base.id,from,dur);
-           send({kind:'groupView',mode:'factors',request:1});const view=msgs.at(-1);if(view.kind!=='groupView')throw Error(JSON.stringify(view));
-           const ids=ks=>view.groups.filter(g=>ks.includes(g.factor)).map(g=>g.id);
-           const refined=f.render(ids(selected),from,dur),other=f.render(ids(selected),from,dur,true);
-           const mix=x.slice(from*16000,(from+dur)*16000);
-           // Randomize three candidate clips deterministically; mix provided separately.
-           const clips=[{name:'baseline group',members:base.members,x:baseline},{name:'top-four anchor-ranked factors',members:selected,x:refined},{name:'complement of selected factors',members:rows.map(r=>r.k).filter(k=>!selected.includes(k)),x:other}];
-           const order=c.name==='EastWing'?[1,0,2]:c.name==='Ice_Sewer'?[2,1,0]:[0,2,1];
-           // Single common attenuation prevents clipping without erasing differences in gain.
-           let peak=0;for(const a of [mix,...clips.map(z=>z.x)])for(const v of a){if(!Number.isFinite(v))throw Error('nonfinite samples');peak=Math.max(peak,Math.abs(v));}
-           const gain=Math.min(1,.95/Math.max(peak,1e-9)),scaled=a=>Float32Array.from(a,v=>v*gain);
-           fs.writeFileSync('auditions/'+c.name+'_reference.wav',wav(scaled(mix)));
-           const packet=new Float32Array((dur*3+2)*16000);order.forEach((idx,i)=>packet.set(scaled(clips[idx].x),i*(dur+1)*16000));
-           fs.writeFileSync('auditions/'+c.name+'_ABC.wav',wav(packet));
-           const manifest={piece:c.name,target:c.target,anchors:c.positive,negative:c.negative,from,duration:dur,rows,groups:gp,selected,baseline:base.members,gain,order:order.map((j,i)=>({label:'ABC'[i],start:i*(dur+1),kind:clips[j].name,members:clips[j].members,rms:rms(clips[j].x)}))};
-           manifests.push(manifest);console.log('ANCHOR_RESULT',JSON.stringify(manifest));
-          }
-          fs.writeFileSync('auditions/ANSWER_KEY.json',JSON.stringify(manifests,null,2));
-          JS
-          node audit.cjs
-      - name: Check audio physics and generate shuffled duplicate-control clips
-        run: |
-          python -m pip install -q numpy
-          python - <<'PY'
-          import json, pathlib, wave, numpy as np
-          p=pathlib.Path('auditions'); out=pathlib.Path('retest'); out.mkdir(exist_ok=True)
-          keys=json.loads((p/'ANSWER_KEY.json').read_text()); report=[]
-          orders={'EastWing':[1,2,0,1],'Ice_Sewer':[0,1,2,1],'Christmas_Day':[1,0,1,2]}
-          def read(path):
-           with wave.open(str(path),'rb') as w:
-            assert (w.getnchannels(),w.getsampwidth(),w.getframerate())==(1,2,16000)
-            return np.frombuffer(w.readframes(w.getnframes()),dtype='<i2').copy()
-          def write(path,x):
-           with wave.open(str(path),'wb') as w:
-            w.setparams((1,2,16000,0,'NONE','not compressed'))
-            w.writeframes(x.astype('<i2').tobytes())
-          def powers(a):
-           x=a.astype(float)/32768
-           v=np.abs(np.fft.rfft(x*np.hanning(len(x))))**2
-           f=np.fft.rfftfreq(len(x),1/16000)
-           return np.array([v[(f>=lo)&(f<hi)].sum() for lo,hi in [(0,180),(180,2000),(2000,8001)]])
-          for k in keys:
-           n=k['piece']; ref=read(p/(n+'_reference.wav')); abc=read(p/(n+'_ABC.wav'))
-           clips=[abc[i*13*16000:(i*13+12)*16000] for i in range(3)]
-           assert len(ref)==192000 and all(len(x)==len(ref) for x in clips)
-           d={r['kind']:i for i,r in enumerate(k['order'])}
-           complement_error=np.linalg.norm(clips[d['top-four anchor-ranked factors']].astype(float)+clips[d['complement of selected factors']].astype(float)-ref)/max(np.linalg.norm(ref.astype(float)),1)
-           stats=[]
-           for i,x in enumerate(clips):
-            a=x.astype(float); b=ref.astype(float)
-            stats.append(dict(label='ABC'[i],kind=k['order'][i]['kind'],rmsRatioDb=float(20*np.log10(max(np.linalg.norm(a)/np.linalg.norm(b),1e-12))),bandRatioDb=(10*np.log10(np.maximum(powers(x)/np.maximum(powers(ref),1e-20),1e-12))).round(2).tolist(),correlation=float(np.dot(a,b)/max(np.linalg.norm(a)*np.linalg.norm(b),1)),relativeError=float(np.linalg.norm(a-b)/max(np.linalg.norm(b),1))))
-           order=orders[n]; packet=np.zeros(51*16000,dtype='<i2')
-           for i,j in enumerate(order):packet[i*13*16000:(i*13+12)*16000]=clips[j]
-           write(out/(n+'_ABCD.wav'),packet); write(out/(n+'_reference.wav'),ref)
-           key=dict(piece=n,original=stats,complementRelativeError=float(complement_error),newOrder=[{'label':'ABCD'[i],'original':'ABC'[j],'kind':k['order'][j]['kind']} for i,j in enumerate(order)])
-           report.append(key); print('RETEST_AUDIT',json.dumps(key))
-          (out/'ANSWER_KEY.json').write_text(json.dumps(report,indent=2))
+          import pathlib, subprocess, urllib.parse, json, numpy as np
+          from scipy import signal
+          import imageio_ffmpeg
+          sr=16000; N=2048; hop=256; eps=1e-12
+          ff=imageio_ffmpeg.get_ffmpeg_exe()
+          def decode(path):
+           return np.frombuffer(subprocess.check_output([ff,'-v','error','-i',path,'-ac','1','-ar',str(sr),'-f','f32le','-']),dtype='<f4').astype(float)
+          x=decode('Database/Ice_Sewer_v3.mp3')
+          def stft(a):return signal.stft(a,fs=sr,nperseg=N,noverlap=N-hop,boundary='zeros',padded=True)[2]
+          def inv(z,n):return signal.istft(z,fs=sr,nperseg=N,noverlap=N-hop,boundary=True)[1][:n]
+          def rms(a):return np.sqrt(np.mean(a*a))
+          def db(a):return 10*np.log10(max(float(a),eps))
+          def sdr(y,d):
+           q=np.dot(y,d)/max(np.dot(d,d),eps)*d
+           return db(np.dot(q,q)/max(np.dot(y-q,y-q),eps))
+          def measure(y,d,o,m):
+           a=np.linalg.lstsq(np.stack([d,o],axis=1),y,rcond=None)[0]
+           return {'si_sdri':round(sdr(y,d)-sdr(m,d),2),'drum_gain':round(float(a[0]),3),'organ_gain':round(float(a[1]),3),'drum_projection_ratio_db':round(db((a[0]*rms(d))**2/max((a[1]*rms(o))**2,eps)),2)}
+          def subtract(m,anchor,method):
+           z=stft(m); az=stft(anchor); p=abs(z)**2
+           # Stationary per-root or phase-indexed magnitude estimate. No waveform phase subtraction.
+           if method=='stationary':a=np.repeat(np.median(abs(az[:,4:-4])**2,axis=1)[:,None],z.shape[1],axis=1)
+           else:a=abs(az)**2
+           # Robust scalar gain estimate from anchor-dominant bins, downweight mixture-only energy.
+           valid=a>max(a.max()*0.001,eps)
+           ratios=p[valid]/np.maximum(a[valid],eps)
+           gain=float(np.clip(np.quantile(ratios,.3),.1,10))
+           mask=np.clip(1-gain*a/np.maximum(p,eps),0,1)
+           return inv(z*mask,len(m)),gain
+          def hpss(m):
+           from scipy.ndimage import median_filter
+           z=stft(m); p=abs(z); h=median_filter(p,size=(1,31)); v=median_filter(p,size=(17,1)); return inv(z*v*v/np.maximum(h*h+v*v,eps),len(m))
+          def compare(m,anchor):
+           a,g=subtract(m,anchor,'stationary'); b,j=subtract(m,anchor,'aligned')
+           return {'HPSS':hpss(m),'stationary':a,'aligned':b}, {'stationary':g,'aligned':j}
+          # Hold out the second B-root block as the accompaniment. Its absence of drums is a listening hypothesis.
+          # Use actual independent recorded drum stems; no fitted parameters from target stems.
+          anchor=x[:4*sr]; organ=x[4*sr:8*sr]
+          root='https://raw.githubusercontent.com/CarlSouthall/MDBDrums/master/'
+          roster=[('BebopJazz',1),('FunkJazz',1),('SwingJazz',2)]
+          rows=[]
+          for name,k in roster:
+           title='MusicDelta_'+name
+           url=root+urllib.parse.quote(f'MDB Drums/audio/multi-tracks/{title}/{title}_STEMS/{title}_STEM_{k:02d}.wav')
+           d=decode(url)[8*sr:12*sr]
+           for ratio in [-6,0,6]:
+            dr=d*rms(organ)*10**(ratio/20)/max(rms(d),eps); m=organ+dr
+            ys,g=compare(m,anchor)
+            results={k:measure(v,dr,organ,m) for k,v in ys.items()}
+            rows.append({'recording':name,'drum_to_organ_db':ratio,'scores':results,'estimated_power_gain':g})
+            print('REFERENCE',json.dumps(rows[-1]))
+          ys,g=compare(organ,anchor); print('NEGATIVE',json.dumps({k:round(db((rms(v)/rms(organ))**2),2) for k,v in ys.items()}))
+          for k in ['HPSS','stationary','aligned']:
+           print('MEDIAN',k,json.dumps({m:round(float(np.median([r['scores'][k][m] for r in rows])),3) for m in rows[0]['scores'][k]}))
+          # Actual 24–36s piece spans A, G, then B roots, use corresponding 4s intro windows.
+          out={k:[] for k in ['HPSS','stationary','aligned']}
+          for t in [24,28,32]:
+           a=t%16;m=x[t*sr:(t+4)*sr];a=x[a*sr:(a+4)*sr];ys,g=compare(m,a)
+           for k,y in ys.items():out[k].append(y)
+           print('REAL',t,json.dumps({'gain':g,'output_relative_db':{k:round(db((rms(y)/rms(m))**2),2) for k,y in ys.items()}}))
+          out={k:np.concatenate(v) for k,v in out.items()}; mix=x[24*sr:36*sr]
+          # Preserve relative gain across all files; separate 12s files avoid ingestion/truncation.
+          import wave
+          p=pathlib.Path('ice_anchor');p.mkdir(exist_ok=True)
+          peak=max(np.max(abs(v)) for v in [mix,*out.values()]);gain=min(1,.95/max(peak,eps))
+          def save(name,y):
+           with wave.open(str(p/(name+'.wav')),'wb') as f:
+            f.setparams((1,2,sr,0,'NONE','not compressed'));f.writeframes(np.rint(y*gain*32767).astype('<i2').tobytes())
+          save('reference',mix)
+          for letter,k in zip('ABC',['aligned','HPSS','stationary']):save(letter,out[k])
+          (p/'ANSWER_KEY.json').write_text(json.dumps({'A':'aligned anchor','B':'HPSS','C':'stationary anchor','gain':gain,'rows':rows},indent=2))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: blind-retest-with-duplicate
-          path: retest/
+          name: ice-negative-anchor-auditions
+          path: ice_anchor/
