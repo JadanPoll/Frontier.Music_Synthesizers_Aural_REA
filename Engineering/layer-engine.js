@@ -267,6 +267,7 @@ function discover(x){
  let err=0,total=0;for(let t=0;t<T;t+=Math.max(1,Math.floor(T/200)))for(let f=0;f<F;f++){
   let q=0;for(let k=0;k<K;k++)q+=W[f*K+k]*H[k*T+t];let v=V[f*T+t];err+=Math.abs(v-q);total+=v;
  }
+ exposureWindows(W,H,T,hop,groups,x.length);
  state={x,W,H,T,hop,groups};progress('Grouping timbres',100);
  postMessage({kind:'ready',groups,relations,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
 }
@@ -291,7 +292,28 @@ function render(id,from,duration,other=false){
  for(let i=0;i<len;i++)out[i]/=Math.max(weight[i],EPS);
  return out;
 }
+// Rank representative windows by model-estimated layer exposure, not just volume.
+ // Compute spectral energy via W^T W; avoids additional FFTs or reconstruction.
+function exposureWindows(W,H,T,hop,groups,len){
+ const G=new Float64Array(K*K);for(let f=0;f<F;f++)for(let i=0;i<K;i++)for(let j=0;j<K;j++)G[i*K+j]+=W[f*K+i]*W[f*K+j];
+ const dt=hop/SR,span=Math.max(1,Math.round(.975/dt)),stride=Math.max(1,Math.round(.128/dt));
+ for(const g of groups){
+  const sel=new Set(g.members),a=new Float64Array(T+1),b=new Float64Array(T+1);
+  for(let t=0;t<T;t++){let aa=0,bb=0;for(let i=0;i<K;i++)for(let j=0;j<K;j++){
+    if(sel.has(i)!==sel.has(j))continue;let q=G[i*K+j]*H[i*T+t]*H[j*T+t];if(sel.has(i))aa+=q;else bb+=q;
+   }a[t+1]=a[t]+aa;b[t+1]=b[t]+bb;
+  }
+  const rows=[];let max=0;
+  for(let t=0;t<=Math.max(0,T-span);t+=stride){let e=Math.min(T,t+span),x=a[e]-a[t],y=b[e]-b[t];max=Math.max(max,x);rows.push({t:Math.min(t*dt,Math.max(0,len/SR-.975)),energy:x,contrast:x/Math.max(EPS,x+y)});}
+  const picks=[];
+  for(const q of rows.filter(q=>q.energy>=.25*max&&q.energy>EPS).sort((u,v)=>v.contrast-u.contrast||v.energy-u.energy)){
+    if(picks.every(p=>Math.abs(p.t-q.t)>=1.5)){picks.push(q);if(picks.length>=3)break;}
+  }
+  g.examples=picks.map(q=>({t:q.t,contrast:q.contrast,relativeEnergy:q.energy/Math.max(max,EPS)}));
+ }
+}
 function excerptStarts(g){
+ if(g.examples?.length)return g.examples.map(q=>q.t);
  let order=Array.from({length:g.activity.length},(_,i)=>i).sort((a,b)=>g.activity[b]-g.activity[a]),out=[];
  for(let i of order){let t=clamp(i*g.step-.25,0,Math.max(0,state.x.length/SR-.975));if(out.every(q=>Math.abs(q-t)>=1.5)){out.push(t);if(out.length>=3)break;}}
  return out;
