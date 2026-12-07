@@ -1,4 +1,4 @@
-name: Musical instruction recovery audit
+name: Percussion separation and grouping audit
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 018073e684ba7ae6a7cadc7b596cb03e95d7eb8b
+          ref: d07726c1c0722d8ea0afdd4f654f78adce2b0e82
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libfluidsynth3 fluid-soundfont-gm ffmpeg
-          python -m pip install -q 'numpy<2' scipy pyfluidsynth 'basic-pitch==0.4.0' 'librosa>=0.10,<0.12'
+          python -m pip install -q 'numpy<2' scipy pyfluidsynth
           cat > prepare.py <<'PY'
           import numpy as np, json, fluidsynth, pathlib, subprocess
           sr=16000
@@ -32,7 +32,7 @@ jobs:
           fs.set_reverb(0,0,0,0);fs.set_chorus(0,0,0,0,0)
           rng=np.random.default_rng(17)
           cases=[]
-          for i,programs in enumerate([[16,14,33],[4,73,24],[81,9,40]]):
+          for i,programs in enumerate([]):
            for condition in ['balanced','quiet-overlap']:
             name=f'known-{i}-{condition}'; D=9;stems=[];truth=[]
             for j,p in enumerate(programs):
@@ -49,7 +49,7 @@ jobs:
              y=y*level/(np.sqrt(np.mean(y*y))+1e-12);stems.append(y.astype('float32'));truth.append(dict(program=p,events=events))
             x=np.sum(stems,axis=0);x.astype('float32').tofile(name+'.f32');np.save(name+'-stems.npy',np.array(stems));cases.append(dict(name=name,truth=truth,kind='known',duration=D))
           # Additional polyphonic arrangements: independent sustained bass, chords, syncopated melody and optional sampled drums.
-          for variant in range(6):
+          for variant in range(12):
            D=12;name=f'poly-{variant}';stems=[];truth=[];drums=[]
            beat=[.5,.42,.60][variant%3]
            for j,p in enumerate([[33,0,73],[38,16,81],[33,24,14]][variant%3]):
@@ -71,10 +71,10 @@ jobs:
             level=.065 if variant<3 or j!=2 else .025
             y=y*level/(np.sqrt(np.mean(y*y))+1e-12);stems.append(y.astype('float32'));truth.append(dict(program=p,events=events))
            dry=np.sum(stems,axis=0);y=np.zeros_like(dry)
-           if variant!=0:
+           if variant%6!=0:
             fs.program_select(9,sf,128,0)
             for k in range(32):
-             t=.15+k*beat/2
+             t=.15+k*beat/2+(0 if variant<6 else [.12,-.085,.075][k%3])
              notes=[42] if k%2 else [42,36 if k%8 in (0,4) else 38]
              if k%8==7:notes=[46]
              for n in notes:
@@ -85,113 +85,81 @@ jobs:
             y=y*(.045 if variant<3 else .020)/(np.sqrt(np.mean(y*y))+1e-12)
            x=dry+y;x.astype('float32').tofile(name+'.f32');np.save(name+'-stems.npy',np.array(stems));np.save(name+'-drums.npy',y)
            cases.append(dict(name=name,truth=truth,drums=drums,kind='known',duration=D,beat=beat))
-          for p in pathlib.Path('Database').glob('*.mp3'):
+          for p in pathlib.Path('Database').glob('EastWing_v2.mp3'):
            name='real-'+p.stem
            # Fixed first 32 seconds; no selection using results.
-           subprocess.run(['ffmpeg','-v','error','-y','-i',str(p),'-t','32','-ac','1','-ar','16000','-f','f32le',name+'.f32'],check=True)
+           subprocess.run(['ffmpeg','-v','error','-y','-i',str(p),'-ac','1','-ar','16000','-f','f32le',name+'.f32'],check=True)
            cases.append(dict(name=name,kind='real',duration=32))
           json.dump(cases,open('cases.json','w'))
           print('CASES',[(c['name'],c['duration']) for c in cases],flush=True)
           
           PY
           python -u prepare.py
-      - name: Execute actual layer engine
+      - name: Actual factor and group waveform audit
         run: |
           cat > engine.cjs <<'JS'
-          const fs=require('fs'),vm=require('vm');
-          const code=fs.readFileSync('Engineering/layer-engine.js','utf8');
-          const f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,render,transcribe,templateNotes,F,K,getState:()=>state};')(()=>{});
-          const cases=JSON.parse(fs.readFileSync('cases.json'));
-          for(const c of cases){
-           const buf=fs.readFileSync(c.name+'.f32'),x=new Float32Array(buf.buffer.slice(buf.byteOffset,buf.byteOffset+buf.byteLength));let t=Date.now();
-           f.discover(x);const d=Date.now()-t;t=Date.now();const model=f.transcribe();const note=Date.now()-t;
-           for(const tr of model.tracks){if(tr.id===-1)continue;const y=f.render(tr.id,0,x.length/16000);fs.writeFileSync(c.name+'-layer'+tr.id+'.f32',Buffer.from(y.buffer));}
-           const st=f.getState();model.factors=Array.from({length:f.K},(_,k)=>({k,group:st.groups.find(g=>g.members.includes(k))?.id,notes:f.templateNotes(st.W,k),w:Array.from({length:f.F},(_,j)=>st.W[j*f.K+k])}));
-          fs.writeFileSync(c.name+'-model.json',JSON.stringify(model));console.log('ENGINE',JSON.stringify({name:c.name,groups:model.tracks.length,events:model.tracks.reduce((s,t)=>s+t.pitchEvents,0),discoveryMs:d,noteMs:note,renderMs:Date.now()-t-note}));
+          const fs=require('fs'),code=fs.readFileSync('Engineering/layer-engine.js','utf8');
+          const f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,render,fingerprint,templateNotes,getState:()=>state};')(()=>{});
+          for(const c of JSON.parse(fs.readFileSync('cases.json'))){
+           const b=fs.readFileSync(c.name+'.f32'),x=new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength)),start=Date.now();f.discover(x);const st=f.getState(),groups=st.groups,rows=[];
+           for(const g of groups){const y=f.render(g.id,0,x.length/16000);fs.writeFileSync(c.name+'-g'+g.id+'.f32',Buffer.from(y.buffer));}
+           const original=st.groups;
+           for(let k=0;k<16;k++){st.groups=[{id:k,members:[k]}];const y=f.render(k,0,x.length/16000),p=f.fingerprint(st.W,st.H,st.T,k,st.hop);fs.writeFileSync(c.name+'-f'+k+'.f32',Buffer.from(y.buffer));rows.push({k,group:original.find(g=>g.members.includes(k)).id,root:p.root,cent:p.cent,periodic:p.periodic,feature:p.feature,notes:f.templateNotes(st.W,k)});}
+           st.groups=original;
+           fs.writeFileSync(c.name+'-factors.json',JSON.stringify({groups:groups.map(g=>({id:g.id,members:g.members,root:g.root,centroid:g.centroid})),factors:rows}));
+           console.log('ENGINE',c.name,Date.now()-start,JSON.stringify(groups.map(g=>g.members)));
           }
-          
           JS
           node engine.cjs
-      - name: Cached decoder ablations and note attribution
-        run: |
-          cat > refine.py <<'PY'
-          import numpy as np,json,time,scipy.io.wavfile as wav,scipy.signal as sig
-          from scipy.optimize import linear_sum_assignment
-          from basic_pitch.inference import predict, Model
-          from basic_pitch import ICASSP_2022_MODEL_PATH
-          from basic_pitch.note_creation import model_output_to_notes
-          from basic_pitch.constants import AUDIO_SAMPLE_RATE,FFT_HOP
-          sr=16000;E=1e-12
-          cases=json.load(open('cases.json'));model=Model(ICASSP_2022_MODEL_PATH)
-          def evs(events):return [dict(t=float(a),d=float(b-a),midi=int(n),amp=float(v)) for a,b,n,v,_ in events]
-          def merge(es):
-           out=[]
-           for e in sorted(es,key=lambda e:(e['midi'],e['t'])):
-            if out and e['midi']==out[-1]['midi'] and abs(e['t']-out[-1]['t'])<=.075:
-             if e['d']>out[-1]['d']:out[-1]=e
-            else:out.append(e)
-           return out
-          def match(truth,est):
-           if not truth or not est:return []
-           a=np.array([e['t'] for e in truth]);b=np.array([e['t'] for e in est]);dt=abs(a[:,None]-b[None,:]);cost=np.where((np.array([e['midi'] for e in truth])[:,None]==np.array([e['midi'] for e in est])[None,:])&(dt<=.075),dt,100.)
-           ii,jj=linear_sum_assignment(cost);return [(int(i),int(j)) for i,j in zip(ii,jj) if cost[i,j]<1]
-          def f1(z):
-           a=np.sum(z,axis=0);return 2*a[0]/max(1,a[1]+a[2])
-          def score(y,z):
-           a=np.dot(y,z)**2/(np.dot(z,z)+E);return 10*np.log10((a+E)/max(E,np.dot(y,y)-a))
-          def suppress(es,ratio):
-           return [e for e in es if not any(e['midi']-q['midi'] in (12,19,24) and abs(e['t']-q['t'])<.055 and e['amp']<ratio*q['amp'] and min(e['t']+e['d'],q['t']+q['d'])-max(e['t'],q['t'])>.6*e['d'] for q in es)]
-          def agree(e,es):
-           return any(e['midi']==q['midi'] and (abs(e['t']-q['t'])<=.12 or min(e['t']+e['d'],q['t']+q['d'])-max(e['t'],q['t'])>=.10) for q in es)
-          params=[(.5,.3,128,True)]+[(o,f,d,m) for o in [.4,.6,.75] for f in [.3,.45] for d in [80,160] for m in [True,False]]
-          results={};attrib=[];real=[];times=[]
-          for c in cases:
-           name=c['name'];x=np.fromfile(name+'.f32',dtype='float32');wav.write('bp-input.wav',sr,x/max(1.,float(abs(x).max())));t=time.perf_counter();out,_,default=predict('bp-input.wav',model);tm=time.perf_counter()-t
-           base=evs(default);decodes={}
-           for o,f,d,m in params:
-            _,e=model_output_to_notes(out,onset_thresh=o,frame_thresh=f,min_note_len=int(round(d/1000*AUDIO_SAMPLE_RATE/FFT_HOP)),melodia_trick=m)
-            decodes[f'{o}/{f}/{d}/{m}']=evs(e)
-           decodes['default']=base
-           for ratio in [.45,.70,.95]:decodes['octave-'+str(ratio)]=suppress(base,ratio)
-           d=json.load(open(name+'-model.json'));ts=[t for t in d['tracks'] if t['id']!=-1];fs=[t['events'] for t in ts];allf=sum([[e for e in es if not e.get('noise')] for es in fs],[])
-           decodes['mix_factor_agreement']=[e for e in base if agree(e,allf)]
+          cat > audit.py <<'PY'
+          import numpy as np,json,scipy.signal as sig, scipy.ndimage as nd
+          E=1e-12;sr=16000
+          def sisdr(y,z):
+           a=np.dot(y,z)**2/(np.dot(z,z)+E)
+           return 10*np.log10((a+E)/(max(E,np.dot(y,y)-a)))
+          def hpss(x):
+           f,t,z=sig.stft(x,sr,nperseg=1024,noverlap=864);a=abs(z)
+           h=nd.median_filter(a,size=(1,31));p=nd.median_filter(a,size=(17,1));m=p*p/(p*p+h*h+E)
+           return sig.istft(z*m,sr,nperseg=1024,noverlap=864)[1][:len(x)]
+          def fitparts(y,stems):
+           # Simultaneous waveform projection onto ground-truth stems. Residual is unmodeled, not assigned to source.
+           coef=np.linalg.lstsq(stems.T,y,rcond=None)[0];e=np.sum((coef[:,None]*stems)**2,axis=1);return coef,e
+          rows=[]
+          for c in json.load(open('cases.json')):
+           name=c['name'];x=np.fromfile(name+'.f32',dtype='float32').astype(float);meta=json.load(open(name+'-factors.json'))
+           F=np.array([np.fromfile(name+'-f'+str(k)+'.f32',dtype='float32') for k in range(16)],dtype=float)
+           G=np.array([np.fromfile(name+'-g'+str(g['id'])+'.f32',dtype='float32') for g in meta['groups']],dtype=float)
            if c['kind']=='real':
-            real.append(dict(name=name,counts={k:len(v) for k,v in decodes.items()}));continue
-           truth=merge(sum([t['events'] for t in c['truth']],[]));results[name]={k:[len(match(truth,v)),len(truth),len(v)] for k,v in decodes.items()}
-           # Source assignment only on correctly recognized global note events. Truth source to group oracle.
-           stems=np.load(name+'-stems.npy').astype(float);ys=[np.fromfile(name+'-layer'+str(t['id'])+'.f32',dtype='float32').astype(float) for t in ts]
-           oracle=[int(np.argmax([score(y,z) for y in ys])) for z in stems]
-           freq,tgrid,z=sig.stft(np.array(ys),sr,nperseg=2048,noverlap=1536,axis=-1);power=abs(z)**2
-           n=0;hits=[0,0,0,0];assignable=0
-           for a,b in match(truth,base):
-            e=base[b];ref=truth[a];source=[j for j,v in enumerate(c['truth']) if any(q['midi']==ref['midi'] and abs(q['t']-ref['t'])<.075 for q in v['events'])]
-            if len(source)!=1:continue
-            expected=oracle[source[0]]
-            # Ambiguous oracle assignments can map multiple physical sources to same group; record coverage.
-            assignable+=1
-            lo=max(0,int((e['t']+.03)*sr/512));hi=max(lo+1,min(power.shape[-1],int((e['t']+min(e['d'],.30))*sr/512)+1));f0=440*2**((e['midi']-69)/12)
-            bins=[np.where(abs(freq-f0*h)<max(10,f0*h*.018))[0] for h in range(1,7) if f0*h<7400]
-            ef=np.array([power[:,v,lo:hi].sum((1,2))/np.sqrt(h+1) for h,v in enumerate(bins) if len(v)])
-            if not len(ef):continue
-            harmonic=ef.sum(0);fund=ef[0];support=np.array([float(agree(e,[q for q in v if not q.get('noise')])) for v in fs])
-            choices=[int(np.argmax(harmonic)),int(np.argmax(fund)),int(np.argmax(harmonic*(.25+.75*support))),int(np.argmax(fund*(.25+.75*support)))]
-            n+=1;hits=[v+int(k==expected) for v,k in zip(hits,choices)]
-           attrib.append(dict(case=name,n=n,hits=hits,oracle_distinct=len(set(oracle)),sources=len(oracle),assignable=assignable))
-           times.append(dict(name=name,infer=round(tm,3)))
-          print('DEFAULT',np.sum([z['default'] for z in results.values()],axis=0).tolist(),flush=True)
-          rank=sorted([(k,round(f1([z[k] for z in results.values()]),3),np.sum([z[k] for z in results.values()],axis=0).tolist()) for k in next(iter(results.values()))],key=lambda r:-r[1])
-          print('THRESHOLDS',json.dumps(rank),flush=True)
-          # Leave one instrument-arrangement family out (paired balance/quiet variants held together).
-          groups=[[f'known-{i}-balanced',f'known-{i}-quiet-overlap'] for i in range(3)]+[[f'poly-{i}',f'poly-{i+3}'] for i in range(3)]
-          held=[];base=[];choices=[]
-          for group in groups:
-           train=[z for k,z in results.items() if k not in group]
-           keys=[k for k in next(iter(results.values())) if not k.startswith('octave-') and k!='mix_factor_agreement']
-           best=max(keys,key=lambda k:f1([z[k] for z in train]));z=[results[k] for k in group]
-           held.extend([r[best] for r in z]);base.extend([r['default'] for r in z]);choices.append(dict(group=group,best=best,held=round(f1([r[best] for r in z]),3),base=round(f1([r['default'] for r in z]),3)))
-          print('HELDOUT',json.dumps(dict(f1=round(f1(held),3),baseline=round(f1(base),3),counts=np.sum(held,axis=0).tolist(),choices=choices)),flush=True)
-          print('ASSIGN',json.dumps(dict(rows=attrib,total=sum(r['n'] for r in attrib),hits=np.sum([r['hits'] for r in attrib],axis=0).tolist())),flush=True)
-          print('REAL_DECODE',json.dumps(real),flush=True);print('TIMES',json.dumps(times),flush=True)
+            for g in meta['groups']:
+             print('REAL_GROUP',json.dumps(g))
+            for v,y in zip(meta['factors'],F):
+             f,t,z=sig.stft(y,sr,nperseg=1024,noverlap=864);p=abs(z)**2;total=p.sum();flux=np.maximum(0,np.diff(np.log1p(abs(z)*1000),axis=1)).sum(0);ac=sig.correlate(flux-flux.mean(),flux-flux.mean(),mode='full')[len(flux)-1:];lag=np.argmax(ac[32:45])+32
+             print('REAL_FACTOR',json.dumps(dict(k=v['k'],group=v['group'],root=round(v['root'],1),periodic=round(v['periodic'],3),rms=round(20*np.log10(np.sqrt(np.mean(y*y))+E),2),low=round(p[f<180].sum()/(total+E),3),hi=round(p[f>=2000].sum()/(total+E),3),repeat=round(ac[lag]/(ac[0]+E),3),lag=lag/100,notes=v['notes'])))
+            continue
+           drums=np.load(name+'-drums.npy').astype(float);pitched=np.load(name+'-stems.npy').astype(float)
+           if np.linalg.norm(drums)<1e-8:continue
+           stems=np.vstack([drums,pitched]);base=sisdr(x,drums)
+           # oracle selects by actual SI-SDR, compare group vs factor and greedy union.
+           bg=int(np.argmax([sisdr(y,drums) for y in G]));bf=int(np.argmax([sisdr(y,drums) for y in F]))
+           def greedy(A):
+            chosen=[];y=np.zeros_like(x);best=-1e9
+            while len(chosen)<len(A):
+             options=[(sisdr(y+v,drums),i) for i,v in enumerate(A) if i not in chosen];s,i=max(options)
+             if s<=best+1e-6:break
+             chosen.append(i);y+=A[i];best=s
+            return y,chosen
+           gu,gi=greedy(G);fu,fi=greedy(F)
+           # oracle within best group: directly localize harm of merging factors.
+           members=meta['groups'][bg]['members'];wu,wi=greedy(F[members])
+           methods={'group':G[bg],'factor':F[bf],'group_union':gu,'factor_union':fu,'within_group':wu,'hpss_mix':hpss(x),'hpss_group':hpss(G[bg])}
+           vals={}
+           for k,y in methods.items():
+            coef,e=fitparts(y,stems);vals[k]=[round(sisdr(y,drums)-base,3),round(10*np.log10((e[0]+E)/(e[1:].sum()+E)),3),round(float(coef[0]),3)]
+           rows.append(dict(case=name,group=bg,members=members,bestFactor=bf,groupUnion=gi,factorUnion=fi,within=[members[i] for i in wi],metrics=vals))
+           print('CASE',json.dumps(rows[-1]),flush=True)
+          for subset in ['all','aligned','shifted']:
+           rr=[r for r in rows if subset=='all' or (int(r['case'].split('-')[-1])<6)==(subset=='aligned')]
+           print('SUMMARY',subset,json.dumps({k:np.round(np.median([r['metrics'][k] for r in rr],axis=0),3).tolist() for k in rr[0]['metrics']}),flush=True)
           
           PY
-          python -u refine.py
+          python -u audit.py
