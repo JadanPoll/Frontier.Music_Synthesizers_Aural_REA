@@ -246,7 +246,7 @@ function trayTap(item,family=null){
  renderInstrumentTray();auditionTray(item);
 }
 function renderInstrumentTray(){
- const root=$('instrumentTray');if(!root||!layerResult)return;
+ const root=$('instrumentTray');if(!root||!layerResult||document.body.classList.contains('palette-dragging'))return;
  $('trayLabel').setAttribute('aria-pressed',String(trayMode==='label'));$('traySound').setAttribute('aria-pressed',String(trayMode==='sound'));
  const heads=$('trayFamilies'),children=$('trayChildren');heads.replaceChildren();children.replaceChildren();
  const list=trayMode==='label'?physicalFamilies:synthFamilies;
@@ -289,8 +289,8 @@ function wireTray(el,item,tap){
   }
   drag.ghost.style.left=e.clientX+'px';drag.ghost.style.top=e.clientY+'px';const target=targetAt(e);if(target!==drag.target){drag.target?.classList.remove('palette-target');drag.target=target;target?.classList.add('palette-target');}
  };
- el.onpointerup=e=>{if(!drag||drag.id!==e.pointerId)return;const moved=drag.moved,target=targetAt(e);clear();if(moved){e.preventDefault();if(target)applyTray(item,target.dataset.layerId===undefined?null:Number(target.dataset.layerId));else trayStatus('Drag canceled · tap to hear or drag again');}else tap();};
- el.onpointercancel=el.onlostpointercapture=()=>{if(drag?.moved)trayStatus('Drag canceled');clear();};
+ el.onpointerup=e=>{if(!drag||drag.id!==e.pointerId)return;const moved=drag.moved,target=targetAt(e);clear();if(moved){e.preventDefault();if(target)applyTray(item,target.dataset.layerId===undefined?null:Number(target.dataset.layerId));else{renderLayerPanel();trayStatus('Drag canceled · tap to hear or drag again');}}else tap();};
+ el.onpointercancel=el.onlostpointercapture=()=>{const moved=drag?.moved;clear();if(moved){renderLayerPanel();trayStatus('Drag canceled');}};
 }
 function applyTray(item,id=null){
  if(!layerResult)return;const time=position(),playing=recPlaying||recPending,ref=recMode==='reference';
@@ -397,9 +397,9 @@ function renderLayerButtons(){
 }
 // Export the actual mask output, not MIDI, boosted playback, or a normalized stem.
 // IEEE float WAV (format 3 + fact chunk) retains all 32-bit samples and relative gain.
-let layerExportRequest=0,layerExportPending=null;
+let layerExportRequest=0,layerExportPending=null,layerExportURL=null;
 function showLayerExport(message=''){const el=$('layerExportStatus');el.hidden=!message;el.textContent=message;}
-function resetLayerExport(){++layerExportRequest;layerExportPending=null;showLayerExport();}
+function resetLayerExport(){++layerExportRequest;layerExportPending=null;if(layerExportURL)URL.revokeObjectURL(layerExportURL);layerExportURL=null;showLayerExport();}
 function layerWav(samples,rate){
  const header=new ArrayBuffer(56),v=new DataView(header);
  const str=(off,s)=>{for(let i=0;i<s.length;i++)v.setUint8(off+i,s.charCodeAt(i));};
@@ -416,7 +416,7 @@ function downloadLayer(id){
  const g=layerResult.groups.find(g=>g.id===id);if(!g)return;
  const clean=s=>s.replace(/[^\w.-]+/g,'_').replace(/^_+|_+$/g,'').slice(0,100);
  const name=clean($('title').textContent.replace(/\.[^.]+$/,''))+'_layer-'+(id+1)+'_'+clean(layerName(g))+'_16k.wav';
- layerExportPending={id,request:++layerExportRequest,name};showLayerExport('Exporting layer '+(id+1)+' · full WAV…');renderLayerButtons();
+ if(layerExportURL)URL.revokeObjectURL(layerExportURL);layerExportURL=null;layerExportPending={id,request:++layerExportRequest,name};showLayerExport('Exporting layer '+(id+1)+' · full WAV…');renderLayerButtons();
  try{layerWorker.postMessage({kind:'layerExport',id,request:layerExportRequest});}catch(e){layerExportPending=null;showLayerExport('WAV export failed: '+e.message);renderLayerButtons();}
 }
 function finishLayerExport(m){
@@ -424,12 +424,13 @@ function finishLayerExport(m){
  layerExportPending=null;renderLayerButtons();
  try{
   if(!m.samples?.length||!m.samples.every(Number.isFinite))throw Error('Invalid rendered samples');
-  const blob=layerWav(m.samples,m.sampleRate),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=job.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
-  showLayerExport('WAV ready · '+job.name+' · '+(blob.size/1048576).toFixed(1)+' MiB');
+  const blob=layerWav(m.samples,m.sampleRate),url=URL.createObjectURL(blob),a=document.createElement('a');layerExportURL=url;a.href=url;a.download=job.name;a.textContent='Save WAV';a.title=job.name;
+  showLayerExport('Layer '+(job.id+1)+' WAV ready · '+(blob.size/1048576).toFixed(1)+' MiB · ');$('layerExportStatus').append(a);a.click();
  }catch(e){showLayerExport('WAV export failed: '+e.message);}
 }
 
 function renderLayerPanel(){
+ if(document.body.classList.contains('palette-dragging'))return;
  $('instrumentTray').hidden=!layerResult;renderInstrumentTray();layerSummary();$('layerRows').replaceChildren();layerCanvases=[];
  $('layerAxis').hidden=!layerResult;
  if(layerResult){
