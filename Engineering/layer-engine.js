@@ -643,11 +643,12 @@ function linkNotes(events){
  const misc=native.tracks.filter(t=>t.id===-1),unassigned=[],frames=new Map(),weights=new Float64Array(K),a=new Float64Array(G),owner=new Int16Array(K);
  groups.forEach((g,i)=>g.members.forEach(k=>owner[k]=i));
  // One FFT per sampled frame, computed lazily and reused across simultaneous notes.
- // Cache raw mixture power only (~24 MB for a five-minute recording at 20 ms).
+ // Chronological traversal plus a bounded ~2 MB cache keeps memory predictable.
  function frame(q){
   let v=frames.get(q);if(v)return v;
   spectrum(x,q*step);v=new Float32Array(F);
   for(let f=1;f<F;f++)v[f]=re[f]**2+im[f]**2;
+  if(frames.size>=512)frames.delete(frames.keys().next().value);
   frames.set(q,v);return v;
  }
  function bandEnergy(q,bands,out){
@@ -670,6 +671,7 @@ function linkNotes(events){
  const clean=events.filter(e=>Number.isInteger(e.midi)&&e.midi>=0&&e.midi<=127&&Number.isFinite(e.t)&&Number.isFinite(e.d)&&e.t>=0&&e.t<duration&&e.d>0).map(e=>({midi:e.midi,t:e.t,d:Math.min(e.d,duration-e.t),velocity:clamp(Math.round(Number(e.velocity)||64),1,127)})).sort((a,b)=>a.midi-b.midi||a.t-b.t);
  // Match the benchmark's 50ms global deduplication; never copy one candidate to several layers.
  const notes=[];for(const e of clean){const p=notes[notes.length-1];if(p&&p.midi===e.midi&&e.t-p.t<=.05){if(e.d>p.d)notes[notes.length-1]=e;}else notes.push(e);}
+ notes.sort((a,b)=>a.t-b.t||a.midi-b.midi);
  for(const e of notes){
   const hz=440*2**((e.midi-69)/12),bands=[];
   for(let h=1;h<=6;h++){const f=hz*h,bw=Math.max(6,.018*f),lo=Math.max(1,Math.ceil((f-bw)*N/SR)),hi=Math.min(F-1,Math.floor((f+bw)*N/SR));bands.push([lo,hi]);}
