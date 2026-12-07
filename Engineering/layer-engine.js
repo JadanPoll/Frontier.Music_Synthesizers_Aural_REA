@@ -322,8 +322,8 @@ function discover(x){
 }
 function render(id,from,duration,other=false){
  if(!state)throw Error('Layer analysis is not ready.');
- const {x,W,H,T,hop,groups}=state,g=groups.find(q=>q.id===id);if(!g)throw Error('Unknown layer.');
- const start=clamp(Math.floor(from*SR),0,Math.max(0,x.length-1)),len=Math.max(1,Math.min(Math.ceil(duration*SR),x.length-start)),out=new Float32Array(len),weight=new Float32Array(len),sel=new Set(g.members),a=new Float64Array(K),rhop=512;
+ const {x,W,H,T,hop,groups}=state,ids=Array.isArray(id)?id:[id],chosen=groups.filter(q=>ids.includes(q.id));if(!chosen.length)throw Error('Unknown layer.');
+ const start=clamp(Math.floor(from*SR),0,Math.max(0,x.length-1)),len=Math.max(1,Math.min(Math.ceil(duration*SR),x.length-start)),out=new Float32Array(len),weight=new Float32Array(len),sel=new Set(chosen.flatMap(g=>g.members)),a=new Float64Array(K),rhop=512;
  // Use the original mixture phase and ratio masks; overlap-add Hann windows.
  // Activations between analyzed frames are linearly interpolated.
  for(let center=Math.floor((start-N/2)/rhop)*rhop;center<start+len+N/2;center+=rhop){
@@ -597,7 +597,11 @@ onmessage=e=>{
  const m=e.data;
  try{
   if(m.kind==='analyze'){state=null;discover(m.samples);}
-  else if(m.kind==='preview'){const samples=render(m.id,m.start,m.duration,m.other);postMessage({kind:'preview',request:m.request,id:m.id,start:m.start,other:m.other,samples},[samples.buffer]);}
+  else if(m.kind==='preview'){
+   const samples=render(m.ids||m.id,m.start,m.duration,m.other),offset=clamp(Math.floor(m.start*SR),0,state.x.length-1);let energy=0,mixEnergy=0,peak=0;
+   for(let i=0;i<samples.length;i++){energy+=samples[i]**2;mixEnergy+=(state.x[offset+i]||0)**2;peak=Math.max(peak,Math.abs(samples[i]));}
+   postMessage({kind:'preview',request:m.request,id:m.id,ids:m.ids||[m.id],start:m.start,other:m.other,samples,rms:Math.sqrt(energy/samples.length),mixRms:Math.sqrt(mixEnergy/samples.length),peak},[samples.buffer]);
+  }
   else if(m.kind==='navigation'||m.kind==='phrases'){
    if(!state)throw Error('Layer analysis is not ready.');
    if(m.kind==='navigation')postMessage({kind:'navigation',request:m.request,attacks:state.nav.attacks,dt:state.nav.dt});
