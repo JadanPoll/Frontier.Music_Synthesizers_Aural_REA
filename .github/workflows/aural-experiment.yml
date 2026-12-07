@@ -1,4 +1,4 @@
-name: Causal acoustic tails and Ice Sewer rhythmic landmarks
+name: Blind delay-evidence regime routing
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -20,7 +20,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libfluidsynth3 fluid-soundfont-gm
           python -m pip install -q numpy scipy pyfluidsynth imageio-ffmpeg
-      - name: Measure landmarks and compare causal tail models
+      - name: Test delay evidence and onset versus tail routing
         run: |
           python - <<'PY'
           import numpy as np, scipy.signal as sig, subprocess,json,pathlib,fluidsynth,imageio_ffmpeg
@@ -116,63 +116,92 @@ jobs:
              length=min(len(kernel),len(h)-k);residual[k:k+length]-=a*kernel[:length]
              used.append(k);events.append((notes[i],float(k*dt+.06)))
            return events
+          from scipy.ndimage import median_filter
+          # Detect a common delayed replica in exposed attacks, without knowing delay or effect flag.
+          # Use signed, pre-emphasized waveform similarity; true common delay should recur at
+          # the same lag across different pitches, unlike ordinary oscillation cycles.
+          def delayed(y,delay,gain):
+           if not delay:return y.copy()
+           out=y.copy()
+           for j in [1,2,3]:
+            k=round(j*delay*sr)
+            if k<len(y):out[k:]+=gain**j*y[:-k]
+           return out
+          def echo_evidence(exposures):
+           curves=[]
+           for y in exposures:
+            v=np.diff(y,prepend=0)
+            a=round(.20*sr); b=a+round(.045*sr)
+            q=v[a:b]; q=q-q.mean()
+            curve=sig.correlate(v[a:],q,mode='valid',method='fft')/max(np.dot(q,q),eps)
+            curve=curve[:round(.40*sr)+1]
+            curves.append(curve)
+           c=np.median(curves,axis=0)
+           # Discount broad correlation due to ringing; seek sharp reproducible lag.
+           novelty=c-median_filter(c,size=161)
+           lo=round(.075*sr); hi=round(.35*sr)
+           idx=lo+int(np.argmax(novelty[lo:hi]))
+           return float(novelty[idx]),float(idx/sr)
+          def result(rs,k):
+           a,b,c=np.sum([r['scores'][k] for r in rs],axis=0)
+           return {'tp':int(a),'pred':int(b),'truth':int(c),'f1':round(float(2*a/max(b+c,1)),3),'precision':round(float(a/max(b,1)),3),'recall':round(float(a/max(c,1)),3)}
           rows=[]
+          # Equal dry, weak echo, strong echo with two unseen delay values, and
+          # mismatched context (exposed events dry, evaluation phrase wet).
+          conditions=[('dry',0,0,0,0),('weak',.13,.25,.13,.25),('strong',.19,.60,.19,.60),('offgrid',.27,.60,.27,.60),('mismatch',.19,.60,0,0)]
           for p in programs:
            cal=[]
            for n in notes:
             a=np.zeros(2*sr);put(a,render(p,n,68,.20),.20);cal.append(a)
            W=np.stack([np.sqrt(np.mean(mag(a)[:,20:38]**2,axis=1)) for a in cal],axis=1)
            W/=np.maximum(np.linalg.norm(W,axis=0),eps)
-           K={}
-           for wet in [False,True]:
-            K[wet]=[]
-            for i,a in enumerate(cal):
-             h=activation(W,mag(echo(a,wet)))[i,14:145]
-             K[wet].append(h/max(h.max(),eps))
-           # Fixed sequence includes intentional repeated notes at the same delay as the effect.
-           for spacing in [.19,.38]:
-            for duration in [.12,.48]:
-             for wet in [False,True]:
+           for name,delay,gain,caldelay,calgain in conditions:
+            exposed=[delayed(a,caldelay,calgain) for a in cal]
+            ev,lag=echo_evidence(exposed)
+            K=[]
+            for i,a in enumerate(exposed):
+             h=activation(W,mag(a))[i,14:145];K.append(h/max(h.max(),eps))
+            print('EVIDENCE',json.dumps({'program':p,'condition':name,'score':ev,'estimated_lag':lag,'calibration_lag':caldelay}),flush=True)
+            for spacing in [.19,.38]:
+             for duration in [.12,.48]:
               for pad in [False,True]:
                y=np.zeros(7*sr);truth=[]
                seq=[60,67,64,72,67,67,76,64,60,72,72,64,76,67,60,60]
                for i,n in enumerate(seq):
                 t0=.30+i*spacing;put(y,render(p,n,80+(i%4)*5,duration),t0,1.);truth.append((n,t0))
-               y=echo(y,wet)
+               y=delayed(y,delay,gain)
                if pad:
-                # Interfering sustained voice, not included in target event labels.
                 for t0,n in [(.10,48),(1.7,55),(3.3,52)]:
                  q=render(19 if p!=19 else 16,n,74,1.2);put(y,q,t0,.7*rms(y)/max(rms(q),eps))
-               H=activation(W,mag(y))
-               predictions={}
+               H=activation(W,mag(y));pred={}
                for th in [.12,.22,.35]:
-                predictions['flux_'+str(th)]=baseline(H,th)
-                predictions['dry_'+str(th)]=pursuit(H,K[False],th)
-                predictions['calibrated_'+str(th)]=pursuit(H,K[wet],th)
-               row={'program':p,'spacing':spacing,'duration':duration,'wet':wet,'pad':pad,'scores':{k:match(truth,v) for k,v in predictions.items()}}
-               rows.append(row)
-          def score(rs,k):
-           a,b,c=np.sum([r['scores'][k] for r in rs],axis=0)
-           return {'tp':int(a),'pred':int(b),'truth':int(c),'f1':round(float(2*a/max(b+c,1)),3),'precision':round(float(a/max(b,1)),3),'recall':round(float(a/max(c,1)),3)}
-          # Select threshold on other programs within each method family. Report the held-out aggregate.
-          families=['flux','dry','calibrated'];keys=list(rows[0]['scores'])
-          for name in families:
-           selected=[]
-           for p in programs:
-            tr=[r for r in rows if r['program']!=p];te=[r for r in rows if r['program']==p]
-            k=max([k for k in keys if k.startswith(name+'_')],key=lambda k:score(tr,k)['f1'])
-            for r in te:selected.append({**r,'scores':{'chosen':r['scores'][k]}})
-           for label,cond in [('all',lambda r:True),('wet',lambda r:r['wet']),('dry',lambda r:not r['wet']),('fast',lambda r:r['spacing']==.19),('slow',lambda r:r['spacing']==.38),('long',lambda r:r['duration']==.48),('short',lambda r:r['duration']==.12),('pad',lambda r:r['pad'])]:
-            print('TAIL_RESULT',name,label,json.dumps(score([r for r in selected if cond(r)],'chosen')),flush=True)
-          # Identifiability counterexample: explicit repetitions of the same recorded sample are
-          # exactly the same signal as a feedforward echo, when times and gains are identical.
-          a=np.zeros(3*sr);w=render(14,67,83,.14);put(a,w,.3);effect=echo(a,True)
-          explicit=a.copy()
-          for delay,g in [(.19,.60),(.38,.34),(.57,.19)]:put(explicit,w,.3+delay,g)
-          print('AMBIGUITY',json.dumps({'max_abs_difference':float(np.max(abs(effect-explicit))),'effect_excitations':1,'explicit_excitations':4}),flush=True)
-          pathlib.Path('tail-causality.json').write_text(json.dumps(rows,indent=2))
+                pred['flux_'+str(th)]=match(truth,baseline(H,th))
+                pred['tail_'+str(th)]=match(truth,pursuit(H,K,th))
+               rows.append({'program':p,'condition':name,'spacing':spacing,'duration':duration,'pad':pad,'evidence':ev,'lag':lag,'scores':pred})
+          # Choose thresholds on OTHER programs. Evaluate separately by acoustic regime.
+          methods=['flux','tail','routed','oracle_regime']
+          keys=list(rows[0]['scores'])
+          selected={k:[] for k in methods}
+          for p in programs:
+           tr=[r for r in rows if r['program']!=p];te=[r for r in rows if r['program']==p]
+           fkey=max([k for k in keys if k.startswith('flux_')],key=lambda k:result(tr,k)['f1'])
+           tkey=max([k for k in keys if k.startswith('tail_')],key=lambda k:result([r for r in tr if r['condition'] in ['weak','strong','offgrid']],k)['f1'])
+           def route(r,threshold):return tkey if r['evidence']>=threshold else fkey
+           def train_score(threshold):
+            rr=[{'scores':{'z':r['scores'][route(r,threshold)]}} for r in tr]
+            return result(rr,'z')['f1']
+           threshold=max([.015,.03,.05,.08,.12,.18,.25,.4,.6,2.],key=train_score)
+           print('ROUTER',json.dumps({'heldout_program':p,'threshold':threshold,'flux':fkey,'tail':tkey}),flush=True)
+           for r in te:
+            choices={'flux':fkey,'tail':tkey,'routed':route(r,threshold),'oracle_regime':tkey if r['condition'] in ['weak','strong','offgrid'] else fkey}
+            for k,v in choices.items():selected[k].append({**r,'scores':{'chosen':r['scores'][v]},'used_tail':v.startswith('tail')})
+          for k,rs in selected.items():
+           for condition in ['all',*[c[0] for c in conditions]]:
+            q=rs if condition=='all' else [r for r in rs if r['condition']==condition]
+            print('RESULT',k,condition,json.dumps({**result(q,'chosen'),'routed_to_tail':sum(r['used_tail'] for r in q),'cases':len(q)}),flush=True)
+          pathlib.Path('regime-routing.json').write_text(json.dumps({'rows':rows,'selected':selected},indent=2))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: tail-causality-metrics
-          path: tail-causality.json
+          name: regime-routing-metrics
+          path: regime-routing.json
