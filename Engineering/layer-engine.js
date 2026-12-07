@@ -316,9 +316,8 @@ function discover(x){
   let q=0;for(let k=0;k<K;k++)q+=W[f*K+k]*H[k*T+t];let v=V[f*T+t];err+=Math.abs(v-q);total+=v;
  }
  exposureWindows(W,H,T,hop,groups,x.length);
- state={x,W,H,T,hop,groups,broad,nav:null};
- // Build only when requested; retain compact magnitude evidence until then.
- state.navigationMagnitude=V;progress('Grouping timbres',100);
+ // Reuse the existing spectrogram once; retain only compact chroma and attack cues.
+ state={x,W,H,T,hop,groups,broad,nav:navigationProfile(V,T,hop)};progress('Grouping timbres',100);
  postMessage({kind:'ready',groups,relations,meta:{frames:T,hopSeconds:hop/SR,trainingFrames:L,rank:K,iterations:ITERS,projectionIterations:PROJECT,groupDistance:.10,relationPairs:relations.length,magnitudeMismatch:err/Math.max(total,EPS),duration:x.length/SR,rate:SR}});
 }
 function render(id,from,duration,other=false){
@@ -601,7 +600,6 @@ onmessage=e=>{
   else if(m.kind==='preview'){const samples=render(m.id,m.start,m.duration,m.other);postMessage({kind:'preview',request:m.request,id:m.id,start:m.start,other:m.other,samples},[samples.buffer]);}
   else if(m.kind==='navigation'||m.kind==='phrases'){
    if(!state)throw Error('Layer analysis is not ready.');
-   if(!state.nav){state.nav=navigationProfile(state.navigationMagnitude,state.T,state.hop);state.navigationMagnitude=null;}
    if(m.kind==='navigation')postMessage({kind:'navigation',request:m.request,attacks:state.nav.attacks,dt:state.nav.dt});
    else postMessage({kind:'phrases',request:m.request,...phraseMatches(state.nav,m.start,4)});
   }
