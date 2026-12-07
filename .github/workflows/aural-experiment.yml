@@ -1,4 +1,4 @@
-name: Independent piano and drum multitrack validation
+name: All-source constituent and exposure oracle
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -156,7 +156,7 @@ jobs:
           for(const c of JSON.parse(fs.readFileSync('cases.json'))){
            const b=fs.readFileSync(c.name+'.f32'),x=new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength)),start=Date.now();f.discover(x);const st=f.getState(),groups=st.groups,rows=[];
            for(let k=0;k<16;k++){st.groups=[{id:k,members:[k]}];const y=f.render(k,0,x.length/16000),p=f.fingerprint(st.W,st.H,st.T,k,st.hop);fs.writeFileSync(c.name+'-f'+k+'.f32',Buffer.from(y.buffer));rows.push({k,root:p.root,cent:p.cent,periodic:p.periodic,feature:p.feature,a:Array.from(p.a)});}
-           st.groups=groups;fs.writeFileSync(c.name+'-factors.json',JSON.stringify({hop:st.hop,groups:groups.map(g=>g.members),factors:rows}));console.log('ENGINE',c.name,Date.now()-start,JSON.stringify(groups.map(g=>g.members)));
+           st.groups=groups;fs.writeFileSync(c.name+'-factors.json',JSON.stringify({hop:st.hop,groups:groups.map(g=>g.members),examples:groups.map(g=>g.examples),factors:rows}));console.log('ENGINE',c.name,Date.now()-start,JSON.stringify(groups.map(g=>g.members)));
           }
           JS
           node engine.cjs
@@ -225,34 +225,50 @@ jobs:
              A=np.array([F[g].sum(0) for g in groups]);b=max(sis(y,D) for y in A);y,ix=union(A,D);results[label]=[round(b-base,3),round(sis(y,D)-base,3),len(groups)]
            cases.append(dict(name=n,feats=feats,target=target,weight=weight/weight.sum(),F=F,D=D,x=x,known=known,results=results,S=S,groups=meta['groups']))
            print('CASE',n,json.dumps(results),flush=True)
-          for family in ['mus','mdb']:
-           cs=[c for c in cases if c['name'].startswith(family) and c['known']]
-           print('GROUP_SUMMARY',family,json.dumps({k:np.round(np.median([c['results'][k] for c in cs],axis=0),3).tolist() for k in cs[0]['results']}),flush=True)
-          # train on controlled arrangements, evaluate real recordings; leave-one-song-out real as separate diagnostic.
-          for mode in ['real-to-mdb']:
-           for feature_set,indices in [('static',list(range(23))),('dynamic',list(range(29)))]:
-            allp=[];ally=[];allw=[];vals=[]
-            for c in [v for v in cases if v['name'].startswith('mdb')]:
-             train=[v for v in cases if v['name'].startswith('mus')]
-             X=np.concatenate([v['feats'][:,indices] for v in train]);y=np.concatenate([v['target'] for v in train]);w=np.concatenate([v['weight'] for v in train])
-             model=make_pipeline(StandardScaler(),LogisticRegression(C=.3,class_weight='balanced',max_iter=1000));model.fit(X,y,logisticregression__sample_weight=w*16)
-             p=model.predict_proba(c['feats'][:,indices])[:,1];allp.extend(p);ally.extend(c['target']);allw.extend(c['weight'])
-             if c['known']:
-              z=c['D'];base=sis(c['x'],z);out=(p[:,None]*c['F']).sum(0);hard=c['F'][p>=.5].sum(0)
-              vals.append([sis(out,z)-base,sis(hard,z)-base,int(sum(p>=.5))])
-            print('TRANSFER',mode,feature_set,json.dumps(dict(auc=round(roc_auc_score(ally,allp,sample_weight=allw),3),median=np.round(np.median(vals,axis=0),3).tolist())),flush=True)
-          
-          # Explicit piano leakage and retained drum amplitude, independently of scale-invariant quality.
+          # All-source evaluation. Enumerate all factor subsets once using cached Gram.
+          bits=((np.arange(1,65536,dtype=np.uint32)[:,None]>>np.arange(16,dtype=np.uint32))&1).astype(np.float64)
+          rows=[];exposure=[];refine=[]
+          train=[c for c in cases if c['name'].startswith('mus')]
+          X=np.concatenate([c['feats'] for c in train]);Y=np.concatenate([c['target'] for c in train]);W=np.concatenate([c['weight'] for c in train])
+          clf=make_pipeline(StandardScaler(),LogisticRegression(C=.3,class_weight='balanced',max_iter=1000));clf.fit(X,Y,logisticregression__sample_weight=W*16)
+          for c in cases:
+           n=c['name'];F,S,x=c['F'],c['S'],c['x'];groups=c['groups'];meta=json.load(open(n+'-factors.json'));C=F@F.T;den=np.sum((bits@C)*bits,axis=1);dots=bits@(F@S.T);target_energy=np.sum(S*S,axis=1);q=dots*dots/(den[:,None]+E)/(target_energy[None,:]+E)
+           G=np.array([F[g].sum(0) for g in groups]);coefs=np.linalg.lstsq(S.T,G.T,rcond=None)[0].T;ener=coefs**2*target_energy
+           # Exclude near silent references; others is a composite MUSDB target, not a physical instrument.
+           for j,z in enumerate(S):
+            if level(z)<1e-5:continue
+            base=sis(x,z);bg=int(np.argmax([sis(y,z) for y in G]));members=groups[bg];within,_=union(F[members],z);greedy,_=union(F,z);exact=F[bits[np.argmax(q[:,j])].astype(bool)].sum(0)
+            name=(['drums','piano','other','other','other','other','other'][j] if n.startswith('mdb') else ['drums','bass','other','vocals'][j])
+            rows.append(dict(case=n,source=name,group=sis(G[bg],z)-base,within=sis(within,z)-base,greedy=sis(greedy,z)-base,exact=sis(exact,z)-base))
+            if n.startswith('mdb') and j==0:
+             p=clf.predict_proba(c['feats'])[:,1];chosen=[k for k in members if p[k]>=.5];y=F[chosen].sum(0) if chosen else G[bg];refine.append(dict(case=n,before=sis(G[bg],z)-base,after=sis(y,z)-base,oracle=sis(within,z)-base,n=len(chosen),orig=len(members)))
+           # Does production exposed-example selector retrieve excerpts with stronger true target attribution?
+           for i,g in enumerate(groups):
+            ex=meta['examples'][i] or []
+            if not ex:continue
+            j=int(np.argmax(ener[i]));z=S[j];y=G[i];N=len(y);L=int(.975*sr);starts=np.arange(0,max(1,N-L+1),int(.128*sr))
+            if N<L or len(starts)==0:continue
+            # local joint projection into true sources; comparison with loudest and feasible oracle.
+            def local(t):
+             a=min(max(0,int(t)),N-L);sl=slice(a,a+L);s=S[:,sl];v=y[sl];coef=np.linalg.lstsq(s.T,v,rcond=None)[0];p=coef*coef*np.sum(s*s,axis=1);return p[j]/(sum(p)+E),np.mean(v*v)
+            # Use cumulative power for screening (no repeated STFT or fit for loudness).
+            cp=np.r_[0,np.cumsum(y*y)];pow=(cp[starts+L]-cp[starts])/L;good=starts[pow>=.25*max(pow)]
+            if not len(good) or max(pow)<1e-10:continue
+            actual=local(round(ex[0]['t']*sr))[0];loud=local(starts[np.argmax(pow)])[0]
+            oracle=max(local(t)[0] for t in good[::max(1,len(good)//24)])
+            exposure.append(dict(case=n,source=j,actual=actual,loud=loud,oracle=oracle))
+          for family in ['mus','mdb-full','mdb-short']:
+           z=[r for r in rows if r['case'].startswith('mus') if family=='mus'] if family=='mus' else [r for r in rows if r['case'].startswith('mdb') and r['case'].endswith(family.split('-')[-1])]
+           for src in sorted(set(r['source'] for r in z)):
+            a=[r for r in z if r['source']==src]
+            print('ALL_SOURCE',family,src,len(a),json.dumps({k:round(float(np.median([r[k] for r in a])),3) for k in ['group','within','greedy','exact']}),flush=True)
+          for family in ['mus','mdb-full','mdb-short']:
+           z=[r for r in exposure if (r['case'].startswith('mus') if family=='mus' else r['case'].startswith('mdb') and r['case'].endswith(family.split('-')[-1]))]
+           print('EXPOSURE',family,len(z),json.dumps({k:round(float(np.median([r[k] for r in z])),3) for k in ['actual','loud','oracle']}),flush=True)
           for suffix in ['full','short']:
-           rows=[]
-           for c in [v for v in cases if v['name'].startswith('mdb') and v['name'].endswith(suffix)]:
-            D,F,S,x=c['D'],c['F'],c['S'],c['x'];G=np.array([F[g].sum(0) for g in c['groups']]);base=sis(x,D)
-            bg=max(range(len(G)),key=lambda i:sis(G[i],D));members=c['groups'][bg]
-            within,_=union(F[members],D);allf,_=union(F,D);gu,_=union(G,D)
-            methods={'group':G[bg],'within':within,'all_factor_union':allf,'group_union':gu}
-            for name,y in methods.items():
-             a=np.linalg.lstsq(S.T,y,rcond=None)[0];e=a*a*np.sum(S*S,axis=1);rows.append((name,sis(y,D)-base,10*np.log10((e[0]+E)/(e[1]+E)),a[0]))
-            print('MDB_CASE',c['name'],json.dumps({name:[round(float(v),3) for v in row[1:]] for name,row in zip(methods,rows[-len(methods):])}),flush=True)
-           print('MDB_METRICS',suffix,json.dumps({name:np.round(np.median([r[1:] for r in rows if r[0]==name],axis=0),3).tolist() for name in ['group','within','all_factor_union','group_union']}),flush=True)
+           z=[r for r in refine if r['case'].endswith(suffix)]
+           print('REFINE',suffix,json.dumps(z),flush=True)
+           print('REFINE_MEDIAN',suffix,json.dumps({k:round(float(np.median([r[k] for r in z])),3) for k in ['before','after','oracle']}),flush=True)
+          
           PY
           python -u audit.py
