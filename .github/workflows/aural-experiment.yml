@@ -21,7 +21,10 @@ jobs:
           python-version: '3.10'
       - name: Reuse real oracle and compare three weights
         run: |
-          python -m pip install -q 'numpy<2'
+          python -m pip install -q 'numpy<2' imageio-ffmpeg
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
           echo '[]' > cases.json
           curl -fL --retry 2 -o musdb.zip https://github.com/sigsep/sigsep-mus-db/releases/download/v0.4.0/MUSDB18-7-STEMS.zip
           echo 'dc2bdfac5b46ce742bd60009866758a5  musdb.zip' | md5sum -c -
