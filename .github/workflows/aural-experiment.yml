@@ -1,4 +1,4 @@
-name: Arrangement-anchor factor audit
+name: Arrangement-anchor blinded retest and waveform audit
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -66,7 +66,45 @@ jobs:
           fs.writeFileSync('auditions/ANSWER_KEY.json',JSON.stringify(manifests,null,2));
           JS
           node audit.cjs
+      - name: Check audio physics and generate shuffled duplicate-control clips
+        run: |
+          python -m pip install -q numpy
+          python - <<'PY'
+          import json, pathlib, wave, numpy as np
+          p=pathlib.Path('auditions'); out=pathlib.Path('retest'); out.mkdir(exist_ok=True)
+          keys=json.loads((p/'ANSWER_KEY.json').read_text()); report=[]
+          orders={'EastWing':[1,2,0,1],'Ice_Sewer':[0,1,2,1],'Christmas_Day':[1,0,1,2]}
+          def read(path):
+           with wave.open(str(path),'rb') as w:
+            assert (w.getnchannels(),w.getsampwidth(),w.getframerate())==(1,2,16000)
+            return np.frombuffer(w.readframes(w.getnframes()),dtype='<i2').copy()
+          def write(path,x):
+           with wave.open(str(path),'wb') as w:
+            w.setparams((1,2,16000,0,'NONE','not compressed'))
+            w.writeframes(x.astype('<i2').tobytes())
+          def powers(a):
+           x=a.astype(float)/32768
+           v=np.abs(np.fft.rfft(x*np.hanning(len(x))))**2
+           f=np.fft.rfftfreq(len(x),1/16000)
+           return np.array([v[(f>=lo)&(f<hi)].sum() for lo,hi in [(0,180),(180,2000),(2000,8001)]])
+          for k in keys:
+           n=k['piece']; ref=read(p/(n+'_reference.wav')); abc=read(p/(n+'_ABC.wav'))
+           clips=[abc[i*13*16000:(i*13+12)*16000] for i in range(3)]
+           assert len(ref)==192000 and all(len(x)==len(ref) for x in clips)
+           d={r['kind']:i for i,r in enumerate(k['order'])}
+           complement_error=np.linalg.norm(clips[d['top-four anchor-ranked factors']].astype(float)+clips[d['complement of selected factors']].astype(float)-ref)/max(np.linalg.norm(ref.astype(float)),1)
+           stats=[]
+           for i,x in enumerate(clips):
+            a=x.astype(float); b=ref.astype(float)
+            stats.append(dict(label='ABC'[i],kind=k['order'][i]['kind'],rmsRatioDb=float(20*np.log10(max(np.linalg.norm(a)/np.linalg.norm(b),1e-12))),bandRatioDb=(10*np.log10(np.maximum(powers(x)/np.maximum(powers(ref),1e-20),1e-12))).round(2).tolist(),correlation=float(np.dot(a,b)/max(np.linalg.norm(a)*np.linalg.norm(b),1)),relativeError=float(np.linalg.norm(a-b)/max(np.linalg.norm(b),1))))
+           order=orders[n]; packet=np.zeros(51*16000,dtype='<i2')
+           for i,j in enumerate(order):packet[i*13*16000:(i*13+12)*16000]=clips[j]
+           write(out/(n+'_ABCD.wav'),packet); write(out/(n+'_reference.wav'),ref)
+           key=dict(piece=n,original=stats,complementRelativeError=float(complement_error),newOrder=[{'label':'ABCD'[i],'original':'ABC'[j],'kind':k['order'][j]['kind']} for i,j in enumerate(order)])
+           report.append(key); print('RETEST_AUDIT',json.dumps(key))
+          (out/'ANSWER_KEY.json').write_text(json.dumps(report,indent=2))
+          PY
       - uses: actions/upload-artifact@v4
         with:
-          name: blinded-arrangement-auditions
-          path: auditions/
+          name: blind-retest-with-duplicate
+          path: retest/
