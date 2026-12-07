@@ -1,4 +1,4 @@
-name: Blind in-recording prototype acquisition
+name: Causal acoustic tails and Ice Sewer rhythmic landmarks
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -20,226 +20,159 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libfluidsynth3 fluid-soundfont-gm
           python -m pip install -q numpy scipy pyfluidsynth imageio-ffmpeg
-      - name: Evaluate blind onset clusters against clean and oracle-selected prototypes
+      - name: Measure landmarks and compare causal tail models
         run: |
           python - <<'PY'
           import numpy as np, scipy.signal as sig, subprocess,json,pathlib,fluidsynth,imageio_ffmpeg
-          sr=16000; eps=1e-12
+          sr=16000;hop=160;dt=hop/sr;eps=1e-12
           ff=imageio_ffmpeg.get_ffmpeg_exe()
-          x=np.frombuffer(subprocess.check_output([ff,'-v','error','-i','Database/Christmas Day.mp3','-ac','1','-ar',str(sr),'-f','f32le','-']),dtype='<f4')
-          def rms(x):return float(np.sqrt(np.mean(x*x)))
-          def db(x):return 20*np.log10(max(float(x),eps))
-          def spec(x):
-           f,t,z=sig.stft(x,fs=sr,nperseg=4096,noverlap=4096-160)
-           return f,t,abs(z)
-          def describe(a,b):
-           y=x[int(a*sr):int(b*sr)];f,t,z=spec(y);p=z*z
-           return {'rms_db':round(db(rms(y)),2),'low_share':round(float(p[f<200].sum()/p.sum()),3),'high_share':round(float(p[f>2000].sum()/p.sum()),3),'flux':round(float(np.maximum(np.diff(np.log1p(z*1000),axis=1),0).sum(0).mean()),3)}
-          print('DURATION',len(x)/sr,flush=True)
-          for a,b in [(0,11.5),(46,57.5),(65,74),(74,83),(104,115),(115,124),(124,131.5)]:
-           if b<=len(x)/sr:print('SECTION',a,b,json.dumps(describe(a,b)),flush=True)
-          # No ground truth on the original: quantify spectral/rhythmic activity, not named instruments.
-          fs=fluidsynth.Synth(gain=.65,samplerate=float(sr))
-          sf=fs.sfload('/usr/share/sounds/sf2/FluidR3_GM.sf2')
-          fs.set_reverb(0,0,0,0);fs.set_chorus(0,0,0,0,0)
+          def decode(p):return np.frombuffer(subprocess.check_output([ff,'-v','error','-i',p,'-ac','1','-ar',str(sr),'-f','f32le','-']),dtype='<f4').astype(float)
+          def rms(y):return float(np.sqrt(np.mean(y*y)))
+          def spec(y,N=2048):return sig.stft(y,fs=sr,nperseg=N,noverlap=N-hop)
+          x=decode('Database/Ice_Sewer_v3.mp3')
+          f,t,z=spec(x);p=abs(z)**2
+          def flux(lo,hi):
+           a=np.log1p(1500*abs(z[(f>=lo)&(f<hi)]))
+           return np.r_[0,np.maximum(np.diff(a,axis=1),0).sum(0)]
+          bands={'low':flux(30,180),'mid':flux(180,1800),'high':flux(1800,7500)}
+          # Landmark audit: fixed intervals from prior decoded arrangement, no tuning to Gemini timings.
+          for lo,hi in [(1,15),(17,32),(33,47),(48,62),(65,80),(81,96),(104,110),(113,119)]:
+           ix=(t>=lo)&(t<hi);row={}
+           for name,a in bands.items():
+            b=a[ix];b=b-b.mean();ac=sig.correlate(b,b,mode='full')[len(b)-1:];ac/=max(ac[0],eps)
+            ps,_=sig.find_peaks(ac);ps=ps[(ps>=9)&(ps<=100)]
+            best=sorted(ps,key=lambda k:ac[k],reverse=True)[:3]
+            # Test common grid at 105 BPM and its subdivisions, without assuming the meter.
+            grid=[]
+            for div in [1,2,4]:
+             period=60/105/div
+             w=np.maximum(a[ix]-np.median(a[ix]),0);v=np.dot(w,np.exp(2j*np.pi*t[ix]/period))/max(w.sum(),eps)
+             grid.append([div,round(float(abs(v)),3),round(float(np.angle(v)/(2*np.pi)*period),4)])
+            row[name]={'ac_peaks':[[round(float(k*dt),3),round(float(ac[k]),3)] for k in best],'grid':grid}
+           print('LANDMARK',lo,hi,json.dumps(row),flush=True)
+          for at in [100,102,103,104,105,106,107,108,109,110,111,112,114,116,118]:
+           ix=(t>=at)&(t<at+.5);v=p[:,ix].mean(1);low=(f>=30)&(f<=220)
+           print('BOOM',at,json.dumps({'low_rms_proxy_db':round(float(10*np.log10(max(v[low].sum(),eps))),2),'low_centroid':round(float(np.dot(f[low],v[low])/max(v[low].sum(),eps)),2),'low_peak':round(float(f[low][np.argmax(v[low])]),2)}),flush=True)
+          # Sample-based event-versus-tail test. Pitch inventory and patch prototypes supplied as
+          # controls, while evaluation event times/counts unknown to all candidates.
+          fs=fluidsynth.Synth(gain=.65,samplerate=float(sr));sf=fs.sfload('/usr/share/sounds/sf2/FluidR3_GM.sf2')
+          fs.set_reverb(0,0,0,0);fs.set_chorus(0,0,0,0)
+          notes=[60,64,67,72,76]
+          programs=[9,11,14,16,24]
           def render(p,n,v,d):
            fs.all_sounds_off(0);fs.program_select(0,sf,0,p);fs.noteon(0,n,v)
            a=fs.get_samples(round(d*sr)).reshape(-1,2).mean(1)/32768.
-           fs.noteoff(0,n);b=fs.get_samples(round((1.8-d)*sr)).reshape(-1,2).mean(1)/32768.
+           fs.noteoff(0,n);b=fs.get_samples(round((1.6-d)*sr)).reshape(-1,2).mean(1)/32768.
            return np.r_[a,b]
-          def place(y,t):
-           out=np.zeros(2*sr);i=round(t*sr);n=min(len(y),len(out)-i);out[i:i+n]=y[:n];return out
-          def freq(n):return 440*2**((n-69)/12)
-          def env(f,z,h):
-           # power in a narrow band centered at the nominated pitch; shared partials intentionally overlap.
-           return np.sqrt(np.sum(z[np.abs(f-h)<=max(5,.018*h)]**2,axis=0)+eps)
-          def features(y,template,n,upper):
-           f,t,z=spec(y);_,_,q=spec(template)
-           a=env(f,z,freq(n));b=env(f,z,freq(upper));ta=env(f,q,freq(n));tb=env(f,q,freq(upper))
-           active=a>max(a.max()*.10,1e-5);valid=active & (t>.13)&(t<1.4)
-           # Amplitude-envelope correlation can be high for genuinely synchronous notes.
-           corr=float(np.corrcoef(np.log(a[valid]+1e-6),np.log(b[valid]+1e-6))[0,1]) if valid.sum()>3 else 0
-           # Frequency-relative novelty: onset strength unique to upper mode, normalized by peak envelope.
-           da=np.maximum(np.diff(a/a.max(),prepend=0),0);dbb=np.maximum(np.diff(b/b.max(),prepend=0),0)
-           novelty=float(np.max(np.maximum(dbb-da,0)[(t>.22)&(t<1.1)]))
-           # Template is a DIFFERENT velocity of lower note; local scaling inferred only from fundamental.
-           expected=tb*a/np.maximum(ta,ta.max()*.05)
-           res=float(np.linalg.norm(np.maximum(b[valid]-expected[valid],0))/max(np.linalg.norm(b[valid]),eps))
-           # Baseline: strength of candidate upper pitch versus fundamental.
-           ratio=float(np.linalg.norm(b[valid])/max(np.linalg.norm(a[valid]),eps))
-           return [ratio,1-np.nan_to_num(corr),novelty,res]
-          def multi_features(y,template,upper_template,n,upper):
-           f,t,z=spec(y);_,_,q=spec(template);_,_,u=spec(upper_template)
-           # Use early spectral envelopes, with actual lower and upper patch exemplars as an explicit oracle.
-           # Fit lower scale from frequencies poorly represented by upper template, not from the colliding bin.
-           Q=np.sqrt(np.mean(q[:,(t>.19)&(t<.45)]**2,axis=1))
-           U=np.sqrt(np.mean(u[:,(t>.19)&(t<.45)]**2,axis=1))
-           Q/=max(np.linalg.norm(Q),eps);U/=max(np.linalg.norm(U),eps)
-           keep=(f>=40)&(f<=6500)
-           Q=Q[keep];U=U[keep];Z=z[keep][:,(t>.13)&(t<1.4)]
-           exclusive=(Q>Q.max()*.025)&(U<Q*.2)
-           if exclusive.sum()<2:exclusive=Q>Q.max()*.15
-           scale=np.maximum(0,(Q[exclusive]@Z[exclusive])/max(np.dot(Q[exclusive],Q[exclusive]),eps))
-           residual=np.maximum(Z-Q[:,None]*scale,0)
-           # Norm of excess projected on the full upper template; account for spectral overlap.
-           support=U>U.max()*.025
-           unique=support&(Q<U*.25)
-           def excess(mask):
-            return float(np.linalg.norm(U[mask]@residual[mask])/max(np.linalg.norm(Z)*np.linalg.norm(U[mask]),eps))
-           # Simultaneous note may only change energy ratios, so compare one vs two nonnegative templates.
-           g=np.stack([Q,U],axis=1); gram=g.T@g; rhs=g.T@Z
-           both=np.linalg.solve(gram+np.eye(2)*1e-8,rhs); both=np.maximum(both,0)
-           # Exact NNLS for two components: choose best feasible interior or single column.
-           lower=np.maximum(rhs[0],0);upper_only=np.maximum(rhs[1],0)
-           e0=np.sum((Z-Q[:,None]*lower)**2,axis=0)
-           e1=np.sum((Z-U[:,None]*upper_only)**2,axis=0)
-           e2=np.sum((Z-g@both)**2,axis=0)
-           improvement=float(np.maximum(e0-np.minimum(e1,e2),0).sum()/max(e0.sum(),eps))
-           # Upper-pitch evidence without its exact template: multiples of pitch vs remaining lower harmonics.
-           low=freq(n);hi=freq(upper)
-           band=np.zeros(len(f),dtype=bool)
-           for h in range(1,9):
-            band|=abs(f-hi*h)<=max(5,hi*h*.012)
-           band=band[keep]
-           comb=float(np.linalg.norm(residual[band])/max(np.linalg.norm(Z[band]),eps))
-           return [excess(support),excess(unique),improvement,comb]
-          # Internal calibration phrases with unknown patch, onset and note labels at inference.
-          # Target pitches are supplied as candidates; separate reference templates are oracle controls.
-          from scipy.ndimage import maximum_filter1d
-          rng=np.random.default_rng(118)
-          def calibration(p,n,upper,regime):
-           dur=9.; y=np.zeros(round(dur*sr)); events=[]
-           def add(program,note,t,v,length,level):
-            w=render(program,note,v,length); i=round(t*sr);j=min(len(y),i+len(w))
-            y[i:j]+=w[:j-i]*level
-            events.append((float(t),int(note),int(program)))
-           sequence=[n,upper,n+5,upper,n,n+7,upper,n,n-5,upper,n,upper]
-           # Separate rendering velocities from the evaluation targets; no repeated evaluation waveform.
-           for i,note in enumerate(sequence):
-            t=.25+i*.70+float(rng.uniform(-.035,.035))
-            if regime=='sparse':
-             length=.23; other=False
-            elif regime=='overlap':
-             length=.50;other=i%3==0
-            else:
-             length=.68;other=True
-            add(p,note,t,int(rng.integers(55,82)),length,1.)
-            if other:
-             # A different patch supplies simultaneous or staggered interfering attacks.
-             add(24 if p!=24 else 0,n+int(rng.choice([-12,0,7,12])),t+(.10 if i%2 else 0),int(rng.integers(60,80)),.38,.75 if regime=='dense' else .45)
-           if regime!='sparse':
-            dry=y.copy()
-            for delay,g in [(.11,.25),(.23,.14)]:
-             k=round(delay*sr);y[k:]+=g*dry[:-k]
-           f,t,z=spec(y)
-           flux=np.r_[0,np.maximum(np.diff(np.log1p(800*z),axis=1),0).sum(0)]
-           peaks,_=sig.find_peaks(flux,prominence=2*np.median(flux),distance=12)
-           # Raw candidate fingerprints: post-onset magnitude less a preceding background estimate.
-           def profile(t0):
-            a=z[:,(t>=t0+.025)&(t<=t0+.18)]
-            b=z[:,(t>=t0-.19)&(t<=t0-.055)]
-            if a.shape[1]<3:return None
-            a=np.sqrt(np.mean(a*a,axis=1))
-            if b.shape[1]:a=np.maximum(a-np.sqrt(np.mean(b*b,axis=1)),0)
-            return a/max(np.linalg.norm(a),eps)
-           profiles=[(float(t[i]),profile(t[i])) for i in peaks]
-           profiles=[(t0,a) for t0,a in profiles if a is not None and np.linalg.norm(a)>.5]
-           # Candidate pitch compatibility using harmonic comb and a frequency-normalized self-similarity.
-           # Unknown pitch labels; select clusters from onset spectra, never use generated events in blind selection.
-           def comb(a,note):
-            h=freq(note); region=(f>=40)&(f<=6500); m=np.zeros(len(f),bool)
-            for k in range(1,13):m|=abs(f-h*k)<=max(6,.012*h*k)
-            return float(np.linalg.norm(a[m&region])**2/max(np.linalg.norm(a[region])**2,eps))
-           def norm(a):return a/max(np.linalg.norm(a),eps)
-           # Cluster near-duplicate spectra without source labels.
-           clusters=[]
-           for t0,a in profiles:
-            scores=[np.dot(a,c['mean']) for c in clusters]
-            if scores and max(scores)>.88:
-             c=clusters[int(np.argmax(scores))];c['members'].append(a);c['times'].append(t0);c['mean']=norm(np.median(c['members'],axis=0))
-            else:clusters.append({'mean':a,'members':[a],'times':[t0]})
-           if len(clusters)<2:return None
-           def scale(a,ratio):return norm(np.interp(f/ratio,f,a,left=0,right=0))
-           ratio=freq(upper)/freq(n)
-           def pairscore(c,d):
-            q,u=c['mean'],d['mean']; relation=float(np.dot(scale(q,ratio),u))
-            # Penalize octave aliases by demanding pitch specificity against the other candidate.
-            pitch=comb(q,n)+comb(u,upper)
-            support=min(len(c['members']),3)+min(len(d['members']),3)
-            return pitch+.75*relation+.045*support
-           pairs=[(pairscore(c,d),i,j) for i,c in enumerate(clusters) for j,d in enumerate(clusters) if i!=j]
-           _,i,j=max(pairs)
-           c,d=clusters[i],clusters[j]
-           # Oracle selection of onset profiles, NOT clean templates; localizes acquisition vs assignment failure.
-           # Use only in separate baseline.
-           def oracle(note):
-            good=[a for t0,a in profiles if any(k==note and pr==p and abs(t0-te)<.09 for te,k,pr in events)]
-            return norm(np.median(good,axis=0)) if good else None
-           oq,ou=oracle(n),oracle(upper)
-           # Diagnostic purity of selected clusters: not used for selecting or scoring.
-           def purity(c,note):
-            return sum(any(k==note and pr==p and abs(t0-te)<.09 for te,k,pr in events) for t0 in c['times'])/len(c['times'])
-           return {'blind':(c['mean'],d['mean']),'oracle_onset':(oq,ou),'purity':[purity(c,n),purity(d,upper)],'clusters':len(clusters),'events':len(profiles)}
-          def score_templates(y,Q,U):
-           f,t,z=spec(y);keep=(f>=40)&(f<=6500)
-           Q=Q[keep];U=U[keep];Q=Q/max(np.linalg.norm(Q),eps);U=U/max(np.linalg.norm(U),eps)
-           Z=z[keep][:,(t>.13)&(t<1.4)]
-           exclusive=(Q>Q.max()*.025)&(U<Q*.2)
-           if exclusive.sum()<2:exclusive=Q>Q.max()*.15
-           scale=np.maximum(0,(Q[exclusive]@Z[exclusive])/max(np.dot(Q[exclusive],Q[exclusive]),eps))
-           R=np.maximum(Z-Q[:,None]*scale,0)
-           unique=(U>U.max()*.025)&(Q<U*.25)
-           return float(np.linalg.norm(U[unique]@R[unique])/max(np.linalg.norm(Z)*np.linalg.norm(U[unique]),eps))
-          rows=[]; acquisition=[]
-          programs=[0,9,10,11,14,16,19,24]
+          def put(y,w,t,scale=1):
+           i=round(t*sr);n=min(len(w),len(y)-i)
+           if n>0:y[i:i+n]+=scale*w[:n]
+          def echo(y,wet):
+           if not wet:return y.copy()
+           out=y.copy()
+           for delay,g in [(0.19,.60),(.38,.34),(.57,.19)]:
+            k=round(delay*sr);out[k:]+=g*y[:-k]
+           return out
+          def mag(y):return abs(spec(y)[2])
+          def activation(W,V):
+           # Nonnegative fit, not independent frequency-bin picking.
+           G=W.T@W; B=W.T@V
+           H=np.maximum(B,eps)
+           for _ in range(60):H*=B/np.maximum(G@H,eps)
+           return H
+          def match(truth,est):
+           hits=[]
+           for n in notes:
+            a=[t for p,t in truth if p==n];b=[t for p,t in est if p==n]
+            pairs=sorted((abs(t-u),i,j) for i,t in enumerate(a) for j,u in enumerate(b) if abs(t-u)<=.055)
+            I=set();J=set()
+            for e,i,j in pairs:
+             if i not in I and j not in J:I.add(i);J.add(j);hits.append(e)
+           return len(hits),len(est),len(truth)
+          def baseline(H,threshold):
+           events=[]
+           for i,h in enumerate(H):
+            flux=np.maximum(np.diff(h,prepend=0),0)
+            peaks,_=sig.find_peaks(flux,prominence=threshold*max(flux.max(),eps),distance=9)
+            for k in peaks:
+             if h[k:k+6].max()>=.08*max(h.max(),eps):events.append((notes[i],float(k*dt)))
+           return events
+          def pursuit(H,K,threshold):
+           # Matched pursuit on nonnegative activation sequences. Candidate impulse responses
+           # start 60ms before nominal attack because centered STFT spreads the onset.
+           events=[]
+           for i,h in enumerate(H):
+            kernel=K[i]; norm=np.dot(kernel,kernel)
+            if norm<eps or h.max()<eps:continue
+            # Peak-normalized kernel; threshold is relative to candidate activation maximum.
+            residual=h.copy();used=[]
+            for _ in range(40):
+             corr=sig.correlate(residual,kernel,mode='full')[len(kernel)-1:len(kernel)-1+len(h)]
+             # Boundary incomplete kernels can exaggerate gains; avoid last 150ms.
+             corr[-15:]=0
+             for k in used:corr[max(0,k-8):k+9]=0
+             k=int(np.argmax(corr));a=max(0,corr[k]/norm)
+             if a<threshold*h.max():break
+             length=min(len(kernel),len(h)-k);residual[k:k+length]-=a*kernel[:length]
+             used.append(k);events.append((notes[i],float(k*dt+.06)))
+           return events
+          rows=[]
           for p in programs:
-           for n in [55,60,65]:
-            for interval in [12,19]:
-             upper=n+interval
-             lowref=place(render(p,n,68,.60),.16);upref=place(render(p,upper,68,.60),.16)
-             f,t,q=spec(lowref);_,_,u=spec(upref)
-             Q=np.sqrt(np.mean(q[:,(t>.19)&(t<.45)]**2,axis=1));U=np.sqrt(np.mean(u[:,(t>.19)&(t<.45)]**2,axis=1))
-             for regime in ['sparse','overlap','dense']:
-              cal=calibration(p,n,upper,regime)
-              acquisition.append({'program':p,'n':n,'interval':interval,'regime':regime,'purity':cal['purity'] if cal else [0,0],'clusters':cal['clusters'] if cal else 0})
-              lower=place(render(p,n,86,.74),.16)
-              for lag in [None,0.,.09,.25]:
-               for level in ([0] if lag is None else [-12,-3]):
-                y=lower.copy()
-                if lag is not None:
-                 up=place(render(p,upper,78,.45),.16+lag)
-                 y+=up*rms(lower)/max(rms(up),eps)*10**(level/20)
-                # Evaluation echo present in all non-sparse conditions, without fitting to the answer.
-                if regime!='sparse':
-                 dry=y.copy()
-                 for delay,g in [(.11,.35),(.23,.19)]:
-                  k=int(delay*sr);y[k:]+=g*dry[:-k]
-                scores={'oracle_clean':score_templates(y,Q,U),'comb':multi_features(y,lowref,upref,n,upper)[-1]}
-                for k in ['blind','oracle_onset']:
-                 a,b=cal[k] if cal else (None,None)
-                 scores[k]=score_templates(y,a,b) if a is not None and b is not None else 0.
-                rows.append({'program':p,'regime':regime,'n':n,'interval':interval,'lag':lag,'label':int(lag is not None),'scores':scores})
-          def stat(y,p):
-           y=np.array(y);p=np.array(p);tp=int(sum((y==1)&(p==1)));fp=int(sum((y==0)&(p==1)));fn=int(sum((y==1)&(p==0)))
-           return {'tp':tp,'fp':fp,'fn':fn,'fpr':round(fp/max(sum(y==0),1),3),'recall':round(tp/max(sum(y==1),1),3)}
-          Y=np.array([r['label'] for r in rows]);P=np.array([r['program'] for r in rows]);R=np.array([r['regime'] for r in rows])
-          for regime in ['sparse','overlap','dense']:
-           ix=R==regime; aa=[a for a in acquisition if a['regime']==regime]
-           print('ACQUISITION',regime,json.dumps({'mean_purity':np.mean([a['purity'] for a in aa],axis=0).tolist(),'both_majority':sum(min(a['purity'])>.5 for a in aa),'n':len(aa),'median_clusters':float(np.median([a['clusters'] for a in aa]))}),flush=True)
-           for key in rows[0]['scores']:
-            X=np.array([r['scores'][key] for r in rows]);pred=np.zeros(len(rows),dtype=int)
-            for p in programs:
-             tr=(P!=p)&ix;te=(P==p)&ix
-             thresholds=np.quantile(X[tr],np.linspace(0,1,101))
-             def bal(t):
-              z=X[tr]>=t;y=Y[tr];return .5*(np.mean(z[y==1])+np.mean(~z[y==0]))
-             threshold=max(thresholds,key=bal);pred[te]=X[te]>=threshold
-            print('RESULT',regime,key,json.dumps(stat(Y[ix],pred[ix])),flush=True)
-            for p in [14,19]:
-             q=ix&(P==p);print('PATCH',regime,key,p,json.dumps(stat(Y[q],pred[q])),flush=True)
-          pathlib.Path('blind-prototypes.json').write_text(json.dumps({'rows':rows,'acquisition':acquisition},indent=2))
+           cal=[]
+           for n in notes:
+            a=np.zeros(2*sr);put(a,render(p,n,68,.20),.20);cal.append(a)
+           W=np.stack([np.sqrt(np.mean(mag(a)[:,20:38]**2,axis=1)) for a in cal],axis=1)
+           W/=np.maximum(np.linalg.norm(W,axis=0),eps)
+           K={}
+           for wet in [False,True]:
+            K[wet]=[]
+            for i,a in enumerate(cal):
+             h=activation(W,mag(echo(a,wet)))[i,14:145]
+             K[wet].append(h/max(h.max(),eps))
+           # Fixed sequence includes intentional repeated notes at the same delay as the effect.
+           for spacing in [.19,.38]:
+            for duration in [.12,.48]:
+             for wet in [False,True]:
+              for pad in [False,True]:
+               y=np.zeros(7*sr);truth=[]
+               seq=[60,67,64,72,67,67,76,64,60,72,72,64,76,67,60,60]
+               for i,n in enumerate(seq):
+                t0=.30+i*spacing;put(y,render(p,n,80+(i%4)*5,duration),t0,1.);truth.append((n,t0))
+               y=echo(y,wet)
+               if pad:
+                # Interfering sustained voice, not included in target event labels.
+                for t0,n in [(.10,48),(1.7,55),(3.3,52)]:
+                 q=render(19 if p!=19 else 16,n,74,1.2);put(y,q,t0,.7*rms(y)/max(rms(q),eps))
+               H=activation(W,mag(y))
+               predictions={}
+               for th in [.12,.22,.35]:
+                predictions['flux_'+str(th)]=baseline(H,th)
+                predictions['dry_'+str(th)]=pursuit(H,K[False],th)
+                predictions['calibrated_'+str(th)]=pursuit(H,K[wet],th)
+               row={'program':p,'spacing':spacing,'duration':duration,'wet':wet,'pad':pad,'scores':{k:match(truth,v) for k,v in predictions.items()}}
+               rows.append(row)
+          def score(rs,k):
+           a,b,c=np.sum([r['scores'][k] for r in rs],axis=0)
+           return {'tp':int(a),'pred':int(b),'truth':int(c),'f1':round(float(2*a/max(b+c,1)),3),'precision':round(float(a/max(b,1)),3),'recall':round(float(a/max(c,1)),3)}
+          # Select threshold on other programs within each method family. Report the held-out aggregate.
+          families=['flux','dry','calibrated'];keys=list(rows[0]['scores'])
+          for name in families:
+           selected=[]
+           for p in programs:
+            tr=[r for r in rows if r['program']!=p];te=[r for r in rows if r['program']==p]
+            k=max([k for k in keys if k.startswith(name+'_')],key=lambda k:score(tr,k)['f1'])
+            for r in te:selected.append({**r,'scores':{'chosen':r['scores'][k]}})
+           for label,cond in [('all',lambda r:True),('wet',lambda r:r['wet']),('dry',lambda r:not r['wet']),('fast',lambda r:r['spacing']==.19),('slow',lambda r:r['spacing']==.38),('long',lambda r:r['duration']==.48),('short',lambda r:r['duration']==.12),('pad',lambda r:r['pad'])]:
+            print('TAIL_RESULT',name,label,json.dumps(score([r for r in selected if cond(r)],'chosen')),flush=True)
+          # Identifiability counterexample: explicit repetitions of the same recorded sample are
+          # exactly the same signal as a feedforward echo, when times and gains are identical.
+          a=np.zeros(3*sr);w=render(14,67,83,.14);put(a,w,.3);effect=echo(a,True)
+          explicit=a.copy()
+          for delay,g in [(.19,.60),(.38,.34),(.57,.19)]:put(explicit,w,.3+delay,g)
+          print('AMBIGUITY',json.dumps({'max_abs_difference':float(np.max(abs(effect-explicit))),'effect_excitations':1,'explicit_excitations':4}),flush=True)
+          pathlib.Path('tail-causality.json').write_text(json.dumps(rows,indent=2))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: blind-prototype-metrics
-          path: blind-prototypes.json
+          name: tail-causality-metrics
+          path: tail-causality.json
