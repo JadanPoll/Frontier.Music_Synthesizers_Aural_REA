@@ -1,4 +1,4 @@
-name: Independent composition end-to-end recomposition audit
+name: Global transcription to acoustic source integration
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -6,9 +6,9 @@ on:
 permissions:
   contents: read
 jobs:
-  compare:
+  audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 14
     env:
       OPENBLAS_NUM_THREADS: 1
       OMP_NUM_THREADS: 1
@@ -19,55 +19,71 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - name: Acquire individual aligned audio MIDI pairs
+      - name: Retrieve aligned stem MIDI and audio
         run: |
           python -m pip install -q 'numpy<2' scipy pretty_midi imageio-ffmpeg pyyaml
           python - <<'PY'
-          import pathlib,json,subprocess,concurrent.futures, numpy as np, pretty_midi, imageio_ffmpeg, yaml
-          from scipy.io import wavfile
+          import pathlib,json,subprocess,concurrent.futures,numpy as np,pretty_midi,imageio_ffmpeg,yaml
           base='https://huggingface.co/datasets/J1mmymm/MIMuT_Data_v2/resolve/main/data/Slakh2100_redux/train/'
-          ids=[1,6,11,16];sr=16000
-          ff=imageio_ffmpeg.get_ffmpeg_exe()
+          ids=[1,6,11,16];sr=16000;ff=imageio_ffmpeg.get_ffmpeg_exe()
           def fetch(url,p):
-           subprocess.run(['curl','-fLsS','--retry','1','--max-time','100','-o',str(p),url],check=True)
-          def prepare(i):
-           name=f'Track{i:05d}';p=pathlib.Path(name);p.mkdir(exist_ok=True)
-           for k in ['all_src.mid','mix.flac','metadata.yaml']:fetch(base+name+'/'+k,p/k)
-           pm=pretty_midi.PrettyMIDI(str(p/'all_src.mid'))
-           x=np.frombuffer(subprocess.check_output([ff,'-v','error','-i',str(p/'mix.flac'),'-ss','8','-t','20','-ac','1','-ar','16000','-f','f32le','-']),dtype='<f4').copy()
-           assert len(x)==20*sr,(name,len(x))
-           x.tofile(name+'.f32')
-           refs=[dict(t=float(n.start-8),d=float(n.end-n.start),midi=int(n.pitch),velocity=int(n.velocity),program=int(inst.program)) for inst in pm.instruments if not inst.is_drum for n in inst.notes if 8<=n.start<28 and n.end<=28]
-           # Raw MIDI pitch is primary; Slakh bass octave convention is evaluated separately.
-           bass=[dict(n,midi=n['midi']-12) if 32<=n['program']<=39 else n for n in refs]
-           print('DATA',name,len(refs),len(pm.instruments),flush=True)
-           return dict(name=name,truth=refs,bass_adjusted=bass,duration=20)
-          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:cases=list(pool.map(prepare,ids))
+           p.parent.mkdir(parents=True,exist_ok=True)
+           subprocess.run(['curl','-fLsS','--retry','1','--max-time','120','-o',str(p),url],check=True)
+          def audio(p):
+           x=np.frombuffer(subprocess.check_output([ff,'-v','error','-i',str(p),'-ss','8','-t','20','-ac','1','-ar','16000','-f','f32le','-']),dtype='<f4').copy()
+           if len(x)<20*sr:x=np.pad(x,(0,20*sr-len(x)))
+           return x[:20*sr]
+          cases=[];jobs=[]
+          for i in ids:
+           name=f'Track{i:05d}';p=pathlib.Path(name)
+           fetch(base+name+'/metadata.yaml',p/'metadata.yaml')
+           d=yaml.safe_load((p/'metadata.yaml').read_text())
+           refs=[]
+           for key,v in sorted(d['stems'].items()):
+            if not v.get('audio_rendered'):continue
+            assert v.get('midi_saved'),(name,key)
+            refs.append(dict(id=key,family=v['inst_class'],drum=bool(v['is_drum'])))
+            for k in ['stems/'+key+'.flac','MIDI/'+key+'.mid']:jobs.append((base+name+'/'+k,p/k))
+           jobs.append((base+name+'/mix.flac',p/'mix.flac'))
+           cases.append(dict(name=name,refs=refs,duration=20))
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:list(pool.map(lambda a:fetch(*a),jobs))
+          for c in cases:
+           name=c['name'];p=pathlib.Path(name);S=[]
+           for ref in c['refs']:
+            key=ref['id'];S.append(audio(p/'stems'/(key+'.flac')))
+            pm=pretty_midi.PrettyMIDI(str(p/'MIDI'/(key+'.mid')))
+            ref['notes']=[dict(t=float(n.start-8),d=float(n.end-n.start),midi=int(n.pitch),velocity=int(n.velocity)) for inst in pm.instruments for n in inst.notes if 8<=n.start<28 and n.end<=28 and not ref['drum']]
+           S=np.stack(S);x=audio(p/'mix.flac');ss=S.sum(0)
+           relative=float(np.linalg.norm(x-ss)/max(np.linalg.norm(x),1e-12))
+           print('DATA',name,json.dumps({'stems':len(S),'mix_residual':relative,'notes':[len(r['notes']) for r in c['refs']]}),flush=True)
+           # Use exact stem sum, avoiding any mix quantization or gain discrepancy.
+           ss.astype('float32').tofile(name+'.f32');np.save(name+'-stems.npy',S)
           json.dump(cases,open('cases.json','w'))
           PY
-      - name: Actual production transcriber
+      - name: Render actual production groups
         run: |
           cat > engine.cjs <<'JS'
-          const fs=require('fs'),code=fs.readFileSync('Engineering/layer-engine.js','utf8'),f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,transcribe,synthesize,getState:()=>state};')(()=>{});
+          const fs=require('fs'),code=fs.readFileSync('Engineering/layer-engine.js','utf8'),f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,transcribe,render,getState:()=>state};')(()=>{});
           for(const c of JSON.parse(fs.readFileSync('cases.json'))){
-           const b=fs.readFileSync(c.name+'.f32'),x=new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength));let t=Date.now();
-           f.discover(x);let m=f.transcribe();
-           fs.writeFileSync(c.name+'-engine.json',JSON.stringify(m.tracks.flatMap(t=>t.events.filter(e=>!e.noise))));
-           console.log('ENGINE',c.name,Date.now()-t,m.tracks.length);
+           const b=fs.readFileSync(c.name+'.f32'),x=new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength));
+           f.discover(x);const st=f.getState(),m=f.transcribe();
+           for(const g of st.groups){const y=f.render(g.id,0,20);fs.writeFileSync(c.name+'-g'+g.id+'.f32',Buffer.from(y.buffer));}
+           fs.writeFileSync(c.name+'-engine.json',JSON.stringify(m.tracks.filter(t=>t.id!==-1)));
+           console.log('ENGINE',c.name,st.groups.length);
           }
           JS
           node engine.cjs
-      - name: Compare established transcription model and reference instructions
+      - name: Evaluate global notes and local source ownership
         run: |
           python -m pip install -q 'basic-pitch==0.4.0' 'librosa>=0.10,<0.12'
           python - <<'PY'
           import json,numpy as np
           from scipy.io import wavfile
+          from scipy.signal import stft
           from scipy.optimize import linear_sum_assignment
           from basic_pitch.inference import predict,Model
           from basic_pitch import ICASSP_2022_MODEL_PATH
-          from collections import defaultdict
-          model=Model(ICASSP_2022_MODEL_PATH)
+          model=Model(ICASSP_2022_MODEL_PATH);eps=1e-12
           def dedup(es,tol=.05):
            out=[]
            for e in sorted(es,key=lambda e:(e['midi'],e['t'])):
@@ -75,68 +91,82 @@ jobs:
              if e['d']>out[-1]['d']:out[-1]=e
             else:out.append(e)
            return out
-          def score(a,b):
-           a=[e for e in a if .15<=e['t']<19.5 and e['t']+e['d']<19.9]
-           b=[e for e in b if .15<=e['t']<19.5 and e['t']+e['d']<19.9]
-           hit=0;off=0
+          def match(a,b,tol=.075):
+           pairs=[]
            for p in set(e['midi'] for e in a+b):
-            x=[e for e in a if e['midi']==p];y=[e for e in b if e['midi']==p]
+            x=[i for i,e in enumerate(a) if e['midi']==p];y=[i for i,e in enumerate(b) if e['midi']==p]
             if not x or not y:continue
-            d=abs(np.array([e['t'] for e in x])[:,None]-np.array([e['t'] for e in y]))
-            i,j=linear_sum_assignment(np.where(d<=.075,d,1e6));v=d[i,j]<=.075
-            hit+=int(v.sum());off+=int(sum(abs(x[u]['t']+x[u]['d']-y[w]['t']-y[w]['d'])<=max(.05,.2*y[w]['d']) for u,w in zip(i[v],j[v])))
-           return [hit,len(a),len(b),off]
-          def stats(v):
-           a,b,c,o=v;return dict(tp=int(a),pred=int(b),truth=int(c),f1=round(2*a/max(b+c,1),3),offset_f1=round(2*o/max(b+c,1),3))
+            d=abs(np.array([a[i]['t'] for i in x])[:,None]-np.array([b[i]['t'] for i in y]))
+            ii,jj=linear_sum_assignment(np.where(d<=tol,d,1e6))
+            pairs.extend((x[i],y[j]) for i,j in zip(ii,jj) if d[i,j]<=tol)
+           return pairs
+          def valid(e):return 10.15<=e['t']<19.5 and e['t']+e['d']<19.9
+          def stats(tp,pred,truth):return dict(tp=int(tp),pred=int(pred),truth=int(truth),f1=round(2*tp/max(pred+truth,1),3))
+          def powers(a):
+           f,t,z=stft(a,16000,nperseg=4096,noverlap=4096-160,axis=-1);return f,t,abs(z)**2
+          def evidence(P,f,t,e):
+           hz=440*2**((e['midi']-69)/12)
+           post=(t>=e['t']+.03)&(t<e['t']+min(.24,max(.10,e['d'])))
+           pre=(t>=e['t']-.18)&(t<e['t']-.035)
+           if not np.any(post):return np.zeros((P.shape[0],3))
+           a=P[:,:,post].mean(axis=2);b=P[:,:,pre].mean(axis=2) if pre.any() else np.zeros_like(a)
+           bands=[]
+           for h in range(1,7):
+            m=abs(f-hz*h)<=max(6,.018*hz*h)
+            bands.append((a[:,m].sum(1),b[:,m].sum(1)))
+           A=np.stack([v[0] for v in bands],axis=1);B=np.stack([v[1] for v in bands],axis=1);w=1/np.sqrt(np.arange(1,7))
+           return np.stack([A[:,0],A@w,np.maximum(A-B,0)@w],axis=1)
           rows=[]
           for c in json.load(open('cases.json')):
-           n=c['name'];x=np.fromfile(n+'.f32','float32');wavfile.write('bp-input.wav',16000,x/max(1.,float(abs(x).max())))
-           def bp(**kwargs):
-            _,_,events=predict('bp-input.wav',model,**kwargs)
-            return [dict(t=float(a),d=float(b-a),midi=int(p),velocity=int(v*127)) for a,b,p,v,_ in events]
-           engine=json.load(open(n+'-engine.json'))
-           choices={'engine_raw':engine,'engine_dedup':dedup(engine),'basic_pitch':dedup(bp()),'basic_pitch_strict':dedup(bp(onset_threshold=.6,frame_threshold=.45,minimum_note_length=80,melodia_trick=False))}
-           for ref in ['truth','bass_adjusted']:
-            truth=dedup(c[ref])
-            for k,a in choices.items():
-             v=score(a,truth);rows.append(dict(song=n,ref=ref,method=k,counts=v));print('NOTES',n,ref,k,json.dumps(stats(v)),flush=True)
-           json.dump({'truth':dedup(c['truth']),'bass_adjusted':dedup(c['bass_adjusted']),**choices},open(n+'-compare.json','w'))
-          for ref in ['truth','bass_adjusted']:
-           for k in choices:
-            v=np.sum([r['counts'] for r in rows if r['ref']==ref and r['method']==k],axis=0).tolist();print('TOTAL',ref,k,json.dumps(stats(v)),flush=True)
-          json.dump(rows,open('end-to-end-results.json','w'))
-          PY
-      - name: Same-palette recomposition audit
-        run: |
-          cat > synth.cjs <<'JS'
-          const fs=require('fs'),code=fs.readFileSync('Engineering/layer-engine.js','utf8'),f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {synthesize};')(()=>{});
-          const pp=JSON.parse(fs.readFileSync('MIDI_Pallete/palette.json','utf8')).patches,patch=pp.find(p=>p.id==='pulse');
-          for(const c of JSON.parse(fs.readFileSync('cases.json'))){
-           const m=JSON.parse(fs.readFileSync(c.name+'-compare.json'));
-           for(const [k,events] of Object.entries(m)){
-            const y=f.synthesize([{patch,events}],0,c.duration).samples;
-            fs.writeFileSync(c.name+'-'+k+'.f32',Buffer.from(y.buffer));
-           }
-          }
-          JS
-          node synth.cjs
-          python - <<'PY'
-          import json,numpy as np
-          from scipy.signal import stft
-          def chroma(y):
-           f,t,z=stft(y,16000,nperseg=2048,noverlap=1536)
-           m=(f>=55)&(f<4000);pc=np.round(69+12*np.log2(f[m]/440)).astype(int)%12
-           return np.array([(abs(z[m][pc==i])**2).sum(0) for i in range(12)])
-          def read(n,k):return np.fromfile(n+'-'+k+'.f32','float32')
-          for c in json.load(open('cases.json')):
-           n=c['name']
-           for ref in ['truth','bass_adjusted']:
-            b=chroma(read(n,ref));v=np.linalg.norm(b,axis=0);active=v>v.max()*.01
-            for k in ['engine_raw','engine_dedup','basic_pitch','basic_pitch_strict']:
-             a=chroma(read(n,k));s=(a*b).sum(0)/(np.linalg.norm(a,axis=0)*v+1e-12)
-             print('RECOMPOSITION',n,ref,k,round(float(np.mean(s[active])),3),flush=True)
+           n=c['name'];x=np.fromfile(n+'.f32','float32');S=np.load(n+'-stems.npy').astype(float);tr=json.load(open(n+'-engine.json'))
+           G=np.stack([np.fromfile(n+'-g'+str(q['id'])+'.f32','float32') for q in tr]).astype(float)
+           # Map each group to its dominant physical source using only first 10 seconds.
+           # Evaluation is disjoint; this mapping is an oracle evaluation aid, not runtime classification.
+           gs=G[:,:160000];ss=S[:,:160000]
+           corr=(gs@ss.T)**2/np.maximum((gs*gs).sum(1)[:,None]*(ss*ss).sum(1)[None,:],eps)
+           mapping=np.argmax(corr,axis=1);quality=corr.max(1)
+           truth=[dict(e,source=j) for j,r in enumerate(c['refs']) for e in r['notes'] if valid(e)]
+           # Collapse within-source duplicate events, preserve actual simultaneous notes from distinct sources.
+           truth=[e for j in range(len(S)) for e in dedup([e for e in truth if e['source']==j])]
+           globaltruth=dedup(truth)
+           wavfile.write('bp-input.wav',16000,x/max(1.,float(abs(x).max())))
+           _,_,events=predict('bp-input.wav',model)
+           bp=dedup([dict(t=float(a),d=float(b-a),midi=int(p),velocity=int(v*127)) for a,b,p,v,_ in events])
+           bp=[e for e in bp if valid(e)]
+           # For a globally correct event, allow any matching true source if unison is ambiguous.
+           gp=match(bp,globaltruth);owners={i:{e['source'] for e in truth if e['midi']==bp[i]['midi'] and abs(e['t']-bp[i]['t'])<=.075} for i,j in gp}
+           f,t,P=powers(G);_,_,SP=powers(S)
+           chosen={k:[] for k in ['fundamental','harmonic','novelty','harmonic_support','stem_oracle','harmonic_abstain']}
+           covered=0;upper=0;correct={k:0 for k in chosen};accepted={k:0 for k in chosen}
+           for i,e in enumerate(bp):
+            A=evidence(P,f,t,e);B=evidence(SP,f,t,e)
+            supports=np.array([any(not v.get('noise') and v['midi']==e['midi'] and abs(v['t']-e['t'])<=.12 for v in q['events']) for q in tr])
+            scores=A[:,1]*(1+.5*supports)
+            g=np.argmax(A[:,1]);rank=np.sort(A[:,1]);margin=float(rank[-1]/max(rank[-2] if len(rank)>1 else 0,eps))
+            picks={'fundamental':int(mapping[np.argmax(A[:,0])]),'harmonic':int(mapping[g]),'novelty':int(mapping[np.argmax(A[:,2])]),'harmonic_support':int(mapping[np.argmax(scores)]),'stem_oracle':int(np.argmax(B[:,1])),'harmonic_abstain':int(mapping[g]) if margin>=1.5 else None}
+            if i in owners:
+             covered+=1;upper+=int(bool(owners[i]&set(mapping)))
+            for k,j in picks.items():
+             if j is None:continue
+             chosen[k].append(dict(e,source=j))
+             if i in owners:accepted[k]+=1;correct[k]+=int(j in owners[i])
+           def source_tp(es):return sum(len(match([e for e in es if e['source']==j],[e for e in truth if e['source']==j])) for j in range(len(S)))
+           native=[dict(e,source=int(mapping[g])) for g,q in enumerate(tr) for e in q['events'] if not e.get('noise') and valid(e)]
+           native=[e for j in range(len(S)) for e in dedup([e for e in native if e['source']==j])]
+           print('MAPPING',n,json.dumps({'groups':len(G),'sources':len(S),'mapped_sources':len(set(mapping)),'median_squared_corr':float(np.median(quality)),'correct_global':covered,'representable':upper,'global_bp':stats(len(gp),len(bp),len(globaltruth))}),flush=True)
+           allchoices={'native':native,**chosen}
+           for k,es in allchoices.items():
+            v=stats(source_tp(es),len(es),len(truth))
+            row={'song':n,'method':k,**v,'correct_owner':correct.get(k,0),'matched_accepted':accepted.get(k,0),'matched_global':covered}
+            rows.append(row);print('RESULT',json.dumps(row),flush=True)
+          for k in rows[0:]:
+           if k['song']!=rows[0]['song']:break
+           name=k['method'];rr=[r for r in rows if r['method']==name]
+           v=stats(sum(r['tp'] for r in rr),sum(r['pred'] for r in rr),sum(r['truth'] for r in rr))
+           print('TOTAL',name,json.dumps({**v,'correct_owner':sum(r['correct_owner'] for r in rr),'matched_accepted':sum(r['matched_accepted'] for r in rr),'matched_global':sum(r['matched_global'] for r in rr)}),flush=True)
+          json.dump(rows,open('attribution-results.json','w'))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: end-to-end-metrics
-          path: end-to-end-results.json
+          name: attribution-metrics
+          path: attribution-results.json
