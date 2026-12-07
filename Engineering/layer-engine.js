@@ -358,9 +358,19 @@ function discover(x){
  const W=fit(small,L),H=project(V,W,T),{groups,relations,diagnostics}=buildGroups(W,H,T,hop,x.length);
  // A magnitude-model mismatch is evidence of imperfect modeling, not proof
  // of extra instruments. Measure on sampled frames without claiming purity.
- let err=0,total=0;for(let t=0;t<T;t+=Math.max(1,Math.floor(T/200)))for(let f=0;f<F;f++){
-  let q=0;for(let k=0;k<K;k++)q+=W[f*K+k]*H[k*T+t];let v=V[f*T+t];err+=Math.abs(v-q);total+=v;
+ const stride=Math.max(1,Math.floor(T/200)),windowSeconds=Math.max(4,Math.ceil(x.length/SR/75)),windows=Array.from({length:Math.ceil(x.length/SR/windowSeconds)},(_,i)=>({t:i*windowSeconds,frames:0,bands:Array.from({length:3},()=>[0,0,0,0,0])})),totals=Array.from({length:3},()=>[0,0,0,0,0]);
+ let err=0,total=0;
+ for(let t=0;t<T;t+=stride){const w=windows[Math.min(windows.length-1,Math.floor(t*hop/SR/windowSeconds))];w.frames++;
+  for(let f=0;f<F;f++){
+   let q=0;for(let k=0;k<K;k++)q+=W[f*K+k]*H[k*T+t];let v=V[f*T+t];err+=Math.abs(v-q);total+=v;
+   const hz=f*SR/N,b=hz<180?0:hz<2000?1:2,a=w.bands[b],p=v*v,d=v-q;
+   a[0]+=p;a[1]+=d*d;a[2]+=Math.max(0,d)**2;a[3]+=Math.min(0,d)**2;a[4]+=q<=EPS?p:0;
+  }
  }
+ for(const w of windows)for(let b=0;b<3;b++)for(let i=0;i<5;i++)totals[b][i]+=w.bands[b][i];
+ const summarize=a=>a[0]>EPS?[a[0],...a.slice(1).map(v=>v/a[0])].map(v=>+v.toPrecision(5)):[a[0],null,null,null,null];
+ diagnostics.modelFit={definition:'Sampled magnitude-model error, NOT discarded waveform or source attribution. Squared magnitude uses globally scaled STFT, not calibrated acoustic power. Ratios can exceed 1. Unsupported means model denominator <= epsilon at analyzed bins; render uses interpolated masks at different frames.',bandHz:[[0,180],[180,2000],[2000,SR/2]],columns:['inputMagnitudeSquared','squaredErrorRatio','underestimateSquaredRatio','overestimateSquaredRatio','unsupportedInputPowerFraction'],sampleStrideFrames:stride,windowSeconds,totals:totals.map(summarize),windows:windows.map(w=>({t:w.t,frames:w.frames,bands:w.bands.map(summarize)}))};
+ diagnostics.engineConfig={sampleRate:SR,fftSize:N,window:'Hann',windowSeconds:N/SR,hopSamples:hop,rank:K,trainingFrameLimit:TRAIN,iterations:ITERS,projectionIterations:PROJECT,objective:'generalized KL on globally max-normalized magnitude',trainingSampling:'80% uniform, remainder high spectral flux',projectionBatch:96,linkage:'complete',distance:'max(0, 1 - cosine(feature), registerPenalty)',registerPenalty:'0.2 * max(0, abs(log2(rootA/rootB))-1.5)',threshold:.1000001,featureWeights:{harmonics:1,duty:.5,variation:.5,onsetP90:.5,releaseP90:.5,oneMinusPeriodicity:.5},render:{mask:'selected sum / total modeled magnitude; original mixture phase',hopSamples:512,epsilon:EPS}};
  exposureWindows(W,H,T,hop,groups,x.length);
  layerLevels(V,W,H,T,hop,groups);
  // Reuse the existing spectrogram once; retain only compact chroma and attack cues.
