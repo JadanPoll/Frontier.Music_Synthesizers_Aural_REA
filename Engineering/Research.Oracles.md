@@ -67,3 +67,16 @@ Next: expose constituent audition/refinement selectively for human-identified co
 - [ISMIR MIR dataset registry](https://github.com/ismir/mir-datasets): discovery index for other task-specific oracles.
 
 Experiment: [independent piano/drum multitrack validation](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47763700508), workflow commit 112364746a4cae079074e90fbcefd7667b98f172. Keep the original 12 MUSDB excerpts as training data for the exploratory factor classifier, and all six MusicDelta songs as external evaluation. Full vs short is a paired comparison, not a new train/test partition. Measure best group, best subset within that group, unrestricted factor union, and grouped union against the reference drum waveform. Also measure jointly projected drum/piano power ratio and drum gain, since SI-SDR alone can reward retaining a small pure part of the source. No audio committed; source licenses continue to apply. No change to production pending evidence.
+
+
+### Beyond percussion: distinct truth contracts for future investigations
+
+| Corpus / tooling | Truth available | Failure class to challenge |
+|---|---|---|
+| [MAESTRO](https://magenta.withgoogle.com/datasets/maestro) | Real piano audio aligned to performance MIDI (~3ms) | Missing/excess notes, chord voicing, repeated notes, pedal tails |
+| [GuitarSet](https://github.com/marl/GuitarSet) | Annotated guitar recordings with individual-string pickup audio | Harmonic ambiguity, simultaneous strings, onset and pitch recovery |
+| [URMP](https://www2.ece.rochester.edu/projects/air/projects/URMP.html) | Individually recorded chamber instruments, score and note annotations | Same-register source interference; coordinated yet distinct parts |
+| [ASAP](https://github.com/fosfrancesco/asap-dataset) | Aligned scores and performances with metrical annotations | Tempo variation, motif identity under performance variation |
+| [mirdata](https://github.com/mir-dataset-loaders/mirdata) | Existing loaders, indexes, annotation formats and validation for many MIR corpora | Avoid rebuilding corpus-specific ingestion |
+
+Do not treat model-separated sources as independent clean reference stems (e.g. separated piano outputs supplied by the Jazz Trio Database). DSD100 substantially overlaps MUSDB18 by construction; a second corpus name does not guarantee independent evaluation. A real oracle requires a reference acquisition mechanism independent of our inference task. These resources are catalogued, not all downloaded or experimentally exercised.
