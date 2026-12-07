@@ -629,6 +629,63 @@ function transcribe(){
  return {duration,dt,tracks,method:'factor-template harmonic peaks + activation events; optional broadband transient cues'};
 }
 
+
+// Link independently detected global note events to acoustic candidates. Measure
+// ratio-masked raw mixture energy, rather than using the factor's inferred notes
+// as corroboration. This is approximate ownership, not instrument identification.
+function linkNotes(events){
+ if(!state)throw Error('Layer analysis is not ready.');
+ const native=transcribe(),{x,W,H,T,hop,groups}=state,G=groups.length,dt=.02,step=320;
+ if(!G)throw Error('No acoustic candidates.');
+ if(!Array.isArray(events))throw Error('Missing global note events.');
+ const duration=x.length/SR,by=groups.map(g=>({...native.tracks.find(t=>t.id===g.id),events:[],pitchEvents:0,noiseEvents:0}));
+ for(const tr of by){tr.events=(native.tracks.find(t=>t.id===tr.id)?.events||[]).filter(e=>e.noise);tr.noiseEvents=tr.events.length;}
+ const misc=native.tracks.filter(t=>t.id===-1),unassigned=[],frames=new Map(),weights=new Float64Array(K),a=new Float64Array(G),owner=new Int16Array(K);
+ groups.forEach((g,i)=>g.members.forEach(k=>owner[k]=i));
+ // One FFT per sampled frame, computed lazily and reused across simultaneous notes.
+ // Chronological traversal plus a bounded ~2 MB cache keeps memory predictable.
+ function frame(q){
+  let v=frames.get(q);if(v)return v;
+  spectrum(x,q*step);v=new Float32Array(F);
+  for(let f=1;f<F;f++)v[f]=re[f]**2+im[f]**2;
+  if(frames.size>=512)frames.delete(frames.keys().next().value);
+  frames.set(q,v);return v;
+ }
+ function bandEnergy(q,bands,out){
+  const v=frame(q),pos=clamp(q*step/hop,0,T-1),l=Math.floor(pos),r=Math.min(T-1,l+1),d=pos-l;
+  for(let k=0;k<K;k++)weights[k]=H[k*T+l]*(1-d)+H[k*T+r]*d;
+  for(let h=0;h<bands.length;h++){const [lo,hi]=bands[h],w=1/Math.sqrt(h+1);
+   for(let f=lo;f<=hi;f++){
+    a.fill(0);let total=0;for(let k=0;k<K;k++){const m=W[f*K+k]*weights[k];a[owner[k]]+=m;total+=m;}
+    if(total<=EPS)continue;
+    for(let g=0;g<G;g++)out[g*6+h]+=w*v[f]*(a[g]/total)**2;
+   }
+  }
+ }
+ function measure(start,end,bands){
+  const out=new Float64Array(G*6);let count=0;
+  for(let q=Math.max(0,Math.ceil(start/dt));q<Math.min(Math.ceil(duration/dt),Math.ceil(end/dt));q++){bandEnergy(q,bands,out);count++;}
+  if(count)for(let j=0;j<out.length;j++)out[j]/=count;
+  return out;
+ }
+ const clean=events.filter(e=>Number.isInteger(e.midi)&&e.midi>=0&&e.midi<=127&&Number.isFinite(e.t)&&Number.isFinite(e.d)&&e.t>=0&&e.t<duration&&e.d>0).map(e=>({midi:e.midi,t:e.t,d:Math.min(e.d,duration-e.t),velocity:clamp(Math.round(Number(e.velocity)||64),1,127)})).sort((a,b)=>a.midi-b.midi||a.t-b.t);
+ // Match the benchmark's 50ms global deduplication; never copy one candidate to several layers.
+ const notes=[];for(const e of clean){const p=notes[notes.length-1];if(p&&p.midi===e.midi&&e.t-p.t<=.05){if(e.d>p.d)notes[notes.length-1]=e;}else notes.push(e);}
+ notes.sort((a,b)=>a.t-b.t||a.midi-b.midi);
+ for(const e of notes){
+  const hz=440*2**((e.midi-69)/12),bands=[];
+  for(let h=1;h<=6;h++){const f=hz*h,bw=Math.max(6,.018*f),lo=Math.max(1,Math.ceil((f-bw)*N/SR)),hi=Math.min(F-1,Math.floor((f+bw)*N/SR));bands.push([lo,hi]);}
+  const post=measure(e.t+.03,e.t+Math.min(.24,Math.max(.10,e.d)),bands),pre=measure(e.t-.18,e.t-.035,bands);
+  let best=-1,score=0,fallback=-1,energy=0;
+  for(let g=0;g<G;g++){let p=0,v=0;for(let h=0;h<6;h++){const i=g*6+h;p+=post[i];v+=Math.max(0,post[i]-pre[i]);}if(v>score){score=v;best=g;}if(p>energy){energy=p;fallback=g;}}
+  if(best<0)best=fallback;
+  if(best<0)unassigned.push(e);else{by[best].events.push(e);by[best].pitchEvents++;}
+ }
+ for(const tr of by)tr.events.sort((a,b)=>a.t-b.t||a.midi-b.midi);
+ if(unassigned.length)misc.push({id:-2,events:unassigned,pitchEvents:unassigned.length,noiseEvents:0,palette:{harmonics:[1,.29,.14,.08]},unassigned:true});
+ return {...native,tracks:[...by,...misc],linked:{input:events.length,unique:notes.length,assigned:notes.length-unassigned.length,unassigned:unassigned.length,view:state.view,stepMs:20},method:'global note candidates + local ratio-masked harmonic onset evidence; approximate ownership'};
+}
+
 // Render note events through a small, replaceable palette, not an audio-to-audio model.
 function synthesize(tracks,from,duration){
  const len=Math.max(1,Math.ceil(Math.min(300,duration)*SR)),out=new Float32Array(len),end=from+len/SR,cache=new Map(),SIZE=2048;
@@ -716,6 +773,7 @@ onmessage=e=>{
    else postMessage({kind:'phrases',request:m.request,...phraseMatches(state.nav,m.start,4)});
   }
   else if(m.kind==='notes'){postMessage({kind:'notes',request:m.request,...transcribe()});}
+  else if(m.kind==='linkedNotes'){postMessage({kind:'linkedNotes',request:m.request,...linkNotes(m.events)});}
   else if(m.kind==='paletteSample'){const p=synthesize(m.tracks,0,1.5);postMessage({kind:'paletteSample',request:m.request,samples:p.samples},[p.samples.buffer]);}
   else if(m.kind==='synthesize'){const p=synthesize(m.tracks,m.start,m.duration);postMessage({kind:'synthesize',request:m.request,start:m.start,count:p.count,samples:p.samples},[p.samples.buffer]);}
   else if(m.kind==='recReference'){if(!state)throw Error('Layer analysis is not ready.');const samples=m.id===null?state.x.slice(Math.floor(m.start*SR),Math.ceil((m.start+m.duration)*SR)):render(m.id,m.start,m.duration);postMessage({kind:'synthesize',reference:true,request:m.request,start:m.start,samples},[samples.buffer]);}
