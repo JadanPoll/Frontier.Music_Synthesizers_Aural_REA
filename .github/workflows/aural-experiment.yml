@@ -1,4 +1,4 @@
-name: Ice Sewer event-local resonance recovery
+name: Held-out recorded piano and drum anchor stress test
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: 83ddd9fedc70fdb286d1ba1bbed7fb85058960d0
-      - name: Measure reference remixes and actual arrangement-conditioned extraction
+      - name: Evaluate disjoint recorded piano anchors with real drum stems
         run: |
           python -m pip install -q numpy scipy imageio-ffmpeg
           python - <<'PY'
@@ -82,44 +82,52 @@ jobs:
           def compare(m,anchor):
            a,g=subtract(m,anchor,'stationary'); b,j=subtract(m,anchor,'aligned')
            return {'HPSS':hpss(m),'stationary':a,'aligned':b,**local_candidates(m,anchor)}, {'stationary':g,'aligned':j}
-          # Hold out the second B-root block as the accompaniment. Its absence of drums is a listening hypothesis.
-          # Use actual independent recorded drum stems; no fitted parameters from target stems.
-          anchor=x[:4*sr]; organ=x[4*sr:8*sr]
+          from concurrent.futures import ThreadPoolExecutor
           root='https://raw.githubusercontent.com/CarlSouthall/MDBDrums/master/'
-          roster=[('BebopJazz',1),('FunkJazz',1),('SwingJazz',2)]
-          rows=[]
-          for name,k in roster:
-           title='MusicDelta_'+name
+          roster=[('CoolJazz',2,3),('ModalJazz',1,3),('LatinJazz',2,3)]
+          def fetch(task):
+           name,k=task; title='MusicDelta_'+name
            url=root+urllib.parse.quote(f'MDB Drums/audio/multi-tracks/{title}/{title}_STEMS/{title}_STEM_{k:02d}.wav')
-           d=decode(url)[8*sr:12*sr]
+           return (name,k),decode(url)
+          with ThreadPoolExecutor(max_workers=6) as pool:
+           stems=dict(pool.map(fetch,[(n,k) for n,d,p in roster for k in (d,p)]))
+          methods=['HPSS','aligned','local','aligned_local','hp_plus_both']
+          rows=[]; neg=[]
+          def evaluate(name,condition,anchor,accomp,drum):
            for ratio in [-6,0,6]:
-            dr=d*rms(organ)*10**(ratio/20)/max(rms(d),eps); m=organ+dr
-            ys,g=compare(m,anchor)
-            results={k:measure(v,dr,organ,m) for k,v in ys.items()}
-            rows.append({'recording':name,'drum_to_organ_db':ratio,'scores':results,'estimated_power_gain':g})
-            print('REFERENCE',json.dumps(rows[-1]))
-          ys,g=compare(organ,anchor); print('NEGATIVE',json.dumps({k:round(db((rms(v)/rms(organ))**2),2) for k,v in ys.items()}))
-          for k in rows[0]['scores']:
-           print('MEDIAN',k,json.dumps({m:round(float(np.median([r['scores'][k][m] for r in rows])),3) for m in rows[0]['scores'][k]}))
-          # Actual 24–36s piece spans A, G, then B roots, use corresponding 4s intro windows.
-          out={k:[] for k in rows[0]['scores']}
-          for t in [24,28,32]:
-           a=t%16;m=x[t*sr:(t+4)*sr];a=x[a*sr:(a+4)*sr];ys,g=compare(m,a)
-           for k,y in ys.items():out[k].append(y)
-           print('REAL',t,json.dumps({'gain':g,'output_relative_db':{k:round(db((rms(y)/rms(m))**2),2) for k,y in ys.items()}}))
-          out={k:np.concatenate(v) for k,v in out.items()}; mix=x[24*sr:36*sr]
-          # Preserve relative gain across all files; separate 12s files avoid ingestion/truncation.
-          import wave
-          p=pathlib.Path('ice_anchor');p.mkdir(exist_ok=True)
-          peak=max(np.max(abs(v)) for v in [mix,*out.values()]);gain=min(1,.95/max(peak,eps))
-          def save(name,y):
-           with wave.open(str(p/(name+'.wav')),'wb') as f:
-            f.setparams((1,2,sr,0,'NONE','not compressed'));f.writeframes(np.rint(y*gain*32767).astype('<i2').tobytes())
-          save('reference',mix)
-          for k,y in out.items():save(k,y)
-          (p/'ANSWER_KEY.json').write_text(json.dumps({'A':'aligned anchor','B':'HPSS','C':'stationary anchor','gain':gain,'rows':rows},indent=2))
+            d=drum*rms(accomp)*10**(ratio/20)/max(rms(drum),eps); m=accomp+d
+            ys,_=compare(m,anchor)
+            scores={k:measure(ys[k],d,accomp,m) for k in methods}
+            row={'name':name,'condition':condition,'ratio':ratio,'scores':scores}
+            rows.append(row); print('CASE',json.dumps(row),flush=True)
+           ys,_=compare(accomp,anchor); neg.append({'name':name,'condition':condition,'db':{k:round(db((rms(ys[k])/rms(accomp))**2),2) for k in methods}})
+          for name,d,p in roster:
+           drum=stems[name,d]; piano=stems[name,p]; n=min(len(drum),len(piano))
+           # Fixed evaluation interval, no selection by algorithm results. The isolated piano anchors are
+           # reference-provided (simulated exposure), not evidence of automatic anchor discovery.
+           start=8*sr; stop=start+4*sr; target=piano[start:stop]; dr=drum[start:stop]
+           if min(rms(target),rms(dr))<1e-5:raise RuntimeError('inactive fixed target '+name)
+           def fingerprint(y):
+            q=np.mean(abs(stft(y))**2,axis=1)**.5
+            return q/max(np.linalg.norm(q),eps)
+           f=fingerprint(target); candidates=[(i,piano[i:i+4*sr]) for i in range(0,n-4*sr+1,4*sr) if i!=start and rms(piano[i:i+4*sr])>1e-5]
+           ranked=sorted([(float(np.dot(f,fingerprint(y))),i,y) for i,y in candidates],key=lambda a:a[0])
+           sim,i,anchor=ranked[-1]; badsim,j,bad=ranked[0]
+           print('ANCHORS',json.dumps({'name':name,'target':8,'closest':i/sr,'similarity':sim,'mismatch':j/sr,'mismatch_similarity':badsim}),flush=True)
+           evaluate(name,'related_piano',anchor,target,dr)
+           evaluate(name,'mismatched_piano',bad,target,dr)
+           # Held-out organ root: same root across a held-out recurrence, unavailable as clean stem in the real later piece;
+           # use the disjoint B-root exposures only for the original benchmark, not here.
+          def summary(rs):
+           return {k:{metric:round(float(np.median([r['scores'][k][metric] for r in rs])),3) for metric in rs[0]['scores'][k]} for k in methods}
+          for condition in ['related_piano','mismatched_piano']:
+           rs=[r for r in rows if r['condition']==condition]
+           print('HELDOUT',condition,json.dumps(summary(rs)),flush=True)
+           print('PAIRED',condition,json.dumps({k:{'better':sum(r['scores'][k]['si_sdri']>r['scores']['HPSS']['si_sdri'] for r in rs),'median_delta':float(np.median([r['scores'][k]['si_sdri']-r['scores']['HPSS']['si_sdri'] for r in rs]))} for k in methods}),flush=True)
+           print('NEGATIVE',condition,json.dumps({k:float(np.median([r['db'][k] for r in neg if r['condition']==condition])) for k in methods}),flush=True)
+          pathlib.Path('heldout-results.json').write_text(json.dumps({'rows':rows,'negative':neg},indent=2))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: ice-event-local-auditions
-          path: ice_anchor/
+          name: heldout-anchor-results
+          path: heldout-results.json
