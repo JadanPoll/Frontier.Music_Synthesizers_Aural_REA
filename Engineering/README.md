@@ -11,3 +11,27 @@ Evaluate each visible feature by three questions:
 3. **Presentation:** Is the capability better represented as a toggle, an immediately recognizable icon, an accented contextual cue, or a less prominent detail?
 
 Prefer meaningful auditory names and navigable relationships over raw measurements. Keep evidence available on demand; don't create separate panels merely because an algorithm produces more data. For example, tapping an instrument candidate highlights its temporal occurrences; a next-occurrence action enables comparative listening. Predictions remain candidates, not recovered stems.
+
+
+## Auditory glossary: v0.6.1
+
+Reference: [GitHub Pocket v0.4.41](https://github.com/JadanPoll/Frontier.Intelligence_OS/blob/main/GitHub-Pocket.user.js), specifically renderSource's stable file-wide landmarks and update-driven local beacons, scope and related references. The analogy is a design hypothesis about useful perceptual associations, not measured neuroscience.
+
+| User-level object | Presentation | Interaction |
+|---|---|---|
+| Whole-piece fingerprint | Stable candidate layer names and aligned activity timelines; compact mix-only candidates and structural landmarks | Tap a name to focus; tap a timeline to seek; play a candidate |
+| Local auditory glossary | At playhead / Now hearing: up to five strongest active candidates, bass cue, selected layer relationships | Green = estimated current activity; purple = focus/relationship; other rows stay in place |
+| Related musical idea | Contextual Find phrase; purple candidate regions on one rail, query anchor and clickable timestamps, semitone shift and relative duration when relevant | Return to query or listen to a candidate |
+| Rhythmic activity | Remembered Rhythm toggle; ochre attack marks on the same rail | Seek by time; attacks are not drum labels |
+| Musical instructions | Notes / recompose opens existing piano roll and patch controls only on demand | Per-layer or all-layer synthesis and MIDI; optional separate Mix notes |
+| Lower-frequency investigation controls | Layer listening & evidence, Signal, Evidence & diagnostics | Exposed examples, boost, detailed scores, numerical features, raw logs |
+
+No separate panel per algorithm. Keep names and time positions stable during playback; active states should change emphasis, not reorganize the map. During solo/reconstructed playback the original audio playhead remains the reference location (At playhead), not an advancing cursor for that preview. Do not conceal ambiguity: uncertain names, overlap cue, unassigned mix notes, approximate phrase candidates. Keep raw evidence copyable. User decides whether actual long-term interactions warrant further subtraction.
+
+### Implementation choices and evidence boundaries
+
+- Navigation uses compact pitch-class vectors and multiband log-spectral-flux attacks derived from the worker's existing magnitude matrix. No new FFT or separation pass; discard magnitude matrix after computing compact profiles. Phrase search is on demand: four-second query, 32 normalized frames, eight duration scales, 12 consistent pitch-class rotations, top five non-overlapping candidates (score >= .72). This is an economical adaptation of the research, not the exact prior native implementation. No DTW, no asserted exact melody identity. A production-function audio canary (eight-note phrase, reversed negative, +5 semitone 1.2x-duration variant) ranked the transformed phrase first at 10.2s, estimated +5 semitones and 1.12x duration, similarity .889; reversed segment did not pass threshold. Single canary, not real-recording accuracy validation.
+- Rhythm intentionally shows general attacks rather than introducing automatic extra noise hits. The prior spectral-novelty percussion discriminator remains research-only. Its false positives and missed quiet hits were consequential.
+- Optional Basic Pitch mix transcription is isolated in a separate cancellable module worker and loaded only on selection. Browser package @spotify/basic-pitch 1.0.1, 22.05 kHz mono, five-minute budget; two decodes from one inference (.5/.3/11 frames with melodia, .6/.45/7 frames without), stored in memory until track changes. Fewer notes is optional; neither decoder is a verified score. No hard source attribution. Mix notes use a reference keys patch by default, not instrument inference. Existing layer transcription and patch controls remain available. Browser CDN/model import and Safari execution unverified; a visible error and retry are provided. The Python audit is not a browser benchmark.
+- Signals, numerical diagnostics and contrast remain available behind the existing Signal toggle; frequency filter stays visible whenever active so the user can restore the original.
+- Version 0.6.1 was syntax checked and inspected for duplicate/missing static IDs. No browser-runtime or long-term usability claim. 
