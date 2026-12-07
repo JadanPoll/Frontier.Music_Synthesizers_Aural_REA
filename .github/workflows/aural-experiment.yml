@@ -1,4 +1,4 @@
-name: Real multitrack oracle - factor grouping and temporal evidence
+name: Independent piano and drum multitrack validation
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -49,7 +49,7 @@ jobs:
              y=y*level/(np.sqrt(np.mean(y*y))+1e-12);stems.append(y.astype('float32'));truth.append(dict(program=p,events=events))
             x=np.sum(stems,axis=0);x.astype('float32').tofile(name+'.f32');np.save(name+'-stems.npy',np.array(stems));cases.append(dict(name=name,truth=truth,kind='known',duration=D))
           # Additional polyphonic arrangements: independent sustained bass, chords, syncopated melody and optional sampled drums.
-          for variant in range(12):
+          for variant in range(0):
            D=12;name=f'poly-{variant}';stems=[];truth=[];drums=[]
            beat=[.5,.42,.60][variant%3]
            for j,p in enumerate([[33,0,73],[38,16,81],[33,24,14]][variant%3]):
@@ -121,6 +121,35 @@ jobs:
            json.dump(cases,open('cases.json','w'))
           PY
           python -u real.py
+          cat > mdb.py <<'PY'
+          import json, pathlib, subprocess, numpy as np, urllib.parse
+          from concurrent.futures import ThreadPoolExecutor
+          import urllib.request
+          # Explicit, metadata-verified stem selection; retain all non-drum stems.
+          roster=[('BebopJazz',1,3,5),('CoolJazz',2,3,5),('FunkJazz',1,3,4),('ModalJazz',1,3,5),('SwingJazz',2,3,4),('LatinJazz',2,3,5)]
+          cases=json.load(open('cases.json'))
+          root='https://raw.githubusercontent.com/CarlSouthall/MDBDrums/master/'
+          def fetch(task):
+           title,k=task
+           name='MusicDelta_'+title
+           path=f'MDB Drums/audio/multi-tracks/{name}/{name}_STEMS/{name}_STEM_{k:02d}.wav'
+           url=root+urllib.parse.quote(path)
+           b=subprocess.check_output(['ffmpeg','-v','error','-i',url,'-ac','1','-ar','16000','-f','f32le','-'],timeout=120)
+           return title,k,np.frombuffer(b,dtype='<f4')
+          with ThreadPoolExecutor(max_workers=6) as ex:
+           all_stems={(title,k):a for title,k,a in ex.map(fetch,[(t,k) for t,d,p,n in roster for k in range(1,n+1)])}
+          for title,d,p,n in roster:
+           a=[all_stems[title,k] for k in range(1,n+1)];N=min(map(len,a));a=np.array([v[:N] for v in a])
+           order=[p-1]+[k for k in range(n) if k not in (d-1,p-1)]
+           for suffix,start,end in [('full',0,N),('short',0,min(N,108855))]:
+            key='mdb-'+title+'-'+suffix
+            z=a[:,start:end];drum=z[d-1];other=z[order];mix=z.sum(0)
+            mix.astype('float32').tofile(key+'.f32');np.save(key+'-drums.npy',drum);np.save(key+'-stems.npy',other)
+            cases.append(dict(name=key,kind='known',duration=len(drum)/16000,piano=True))
+            print('MDB_SOURCE',key,len(drum), 'drum_rms',float(np.sqrt(np.mean(drum**2))), 'piano_rms',float(np.sqrt(np.mean(other[0]**2))),flush=True)
+          json.dump(cases,open('cases.json','w'))
+          PY
+          python -u mdb.py
           cat > engine.cjs <<'JS'
           const fs=require('fs'),code=fs.readFileSync('Engineering/layer-engine.js','utf8');
           const f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,render,fingerprint,getState:()=>state};')(()=>{});
@@ -194,17 +223,17 @@ jobs:
             base=sis(x,D)
             for label,groups in [('actual',meta['groups'])]+[(str(t),grouping(meta,t)) for t in [.025,.05,.075]]+[(f'decay-{g}',grouping(meta,.1,feats,g)) for g in [4,8,12]]+[('singleton',[[i] for i in range(16)])]:
              A=np.array([F[g].sum(0) for g in groups]);b=max(sis(y,D) for y in A);y,ix=union(A,D);results[label]=[round(b-base,3),round(sis(y,D)-base,3),len(groups)]
-           cases.append(dict(name=n,feats=feats,target=target,weight=weight/weight.sum(),F=F,D=D,x=x,known=known,results=results))
+           cases.append(dict(name=n,feats=feats,target=target,weight=weight/weight.sum(),F=F,D=D,x=x,known=known,results=results,S=S,groups=meta['groups']))
            print('CASE',n,json.dumps(results),flush=True)
-          for family in ['poly','mus']:
+          for family in ['mus','mdb']:
            cs=[c for c in cases if c['name'].startswith(family) and c['known']]
            print('GROUP_SUMMARY',family,json.dumps({k:np.round(np.median([c['results'][k] for c in cs],axis=0),3).tolist() for k in cs[0]['results']}),flush=True)
           # train on controlled arrangements, evaluate real recordings; leave-one-song-out real as separate diagnostic.
-          for mode in ['synthetic-to-real','real-heldout']:
+          for mode in ['real-to-mdb']:
            for feature_set,indices in [('static',list(range(23))),('dynamic',list(range(29)))]:
             allp=[];ally=[];allw=[];vals=[]
-            for c in [v for v in cases if v['name'].startswith('mus')]:
-             train=[v for v in cases if v['name'].startswith('poly' if mode=='synthetic-to-real' else 'mus') and v is not c]
+            for c in [v for v in cases if v['name'].startswith('mdb')]:
+             train=[v for v in cases if v['name'].startswith('mus')]
              X=np.concatenate([v['feats'][:,indices] for v in train]);y=np.concatenate([v['target'] for v in train]);w=np.concatenate([v['weight'] for v in train])
              model=make_pipeline(StandardScaler(),LogisticRegression(C=.3,class_weight='balanced',max_iter=1000));model.fit(X,y,logisticregression__sample_weight=w*16)
              p=model.predict_proba(c['feats'][:,indices])[:,1];allp.extend(p);ally.extend(c['target']);allw.extend(c['weight'])
@@ -213,5 +242,17 @@ jobs:
               vals.append([sis(out,z)-base,sis(hard,z)-base,int(sum(p>=.5))])
             print('TRANSFER',mode,feature_set,json.dumps(dict(auc=round(roc_auc_score(ally,allp,sample_weight=allw),3),median=np.round(np.median(vals,axis=0),3).tolist())),flush=True)
           
+          # Explicit piano leakage and retained drum amplitude, independently of scale-invariant quality.
+          for suffix in ['full','short']:
+           rows=[]
+           for c in [v for v in cases if v['name'].startswith('mdb') and v['name'].endswith(suffix)]:
+            D,F,S,x=c['D'],c['F'],c['S'],c['x'];G=np.array([F[g].sum(0) for g in c['groups']]);base=sis(x,D)
+            bg=max(range(len(G)),key=lambda i:sis(G[i],D));members=c['groups'][bg]
+            within,_=union(F[members],D);allf,_=union(F,D);gu,_=union(G,D)
+            methods={'group':G[bg],'within':within,'all_factor_union':allf,'group_union':gu}
+            for name,y in methods.items():
+             a=np.linalg.lstsq(S.T,y,rcond=None)[0];e=a*a*np.sum(S*S,axis=1);rows.append((name,sis(y,D)-base,10*np.log10((e[0]+E)/(e[1]+E)),a[0]))
+            print('MDB_CASE',c['name'],json.dumps({name:[round(float(v),3) for v in row[1:]] for name,row in zip(methods,rows[-len(methods):])}),flush=True)
+           print('MDB_METRICS',suffix,json.dumps({name:np.round(np.median([r[1:] for r in rows if r[0]==name],axis=0),3).tolist() for name in ['group','within','all_factor_union','group_union']}),flush=True)
           PY
           python -u audit.py
