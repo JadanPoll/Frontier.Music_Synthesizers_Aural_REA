@@ -318,11 +318,62 @@ function excerptStarts(g){
  for(let i of order){let t=clamp(i*g.step-.25,0,Math.max(0,state.x.length/SR-.975));if(out.every(q=>Math.abs(q-t)>=1.5)){out.push(t);if(out.length>=3)break;}}
  return out;
 }
+// On-demand differential listening. Match repeated passages before subtraction;
+// the result is acoustic change, never an inferred new instrument.
+function comparePassages(a,b,duration=4){
+ if(!state)throw Error('Layer analysis is not ready.');
+ const x=state.x,hop=256,len=Math.min(Math.floor(duration*SR),x.length-Math.floor(Math.max(a,b)*SR));
+ if(len<SR)throw Error('Not enough shared passage duration.');
+ const starts=[a,b].map(t=>Math.floor(t*SR)),T=Math.ceil(len/hop)+1;
+ function read(start){
+  const mag=new Float32Array(T*F),energy=new Float64Array(T);let peak=0;
+  for(let t=0;t<T;t++){
+   for(let i=0;i<N;i++){const j=t*hop-N/2+i;re[i]=(j>=0&&j<len?x[start+j]||0:0)*win[i];im[i]=0;}fft();
+   for(let f=0;f<F;f++){const v=Math.hypot(re[f],im[f]);mag[t*F+f]=v;energy[t]+=v*v;peak=Math.max(peak,v);}
+  }
+  return {mag,energy,peak};
+ }
+ const A=read(starts[0]),B=read(starts[1]),amax=Math.max(...A.energy),bmax=Math.max(...B.energy);
+ let score=-1,lag=0;
+ for(let k=-6;k<=6;k++){
+  let sum=0,count=0;
+  for(let t=Math.max(0,-k);t<Math.min(T,T-k);t++){
+   const u=t+k,aa=A.energy[t],bb=B.energy[u];if(aa<amax*.005||bb<bmax*.005||aa*bb<1e-12)continue;
+   let dot=0;for(let f=0;f<F;f++)dot+=A.mag[t*F+f]*B.mag[u*F+f];sum+=dot/Math.sqrt(aa*bb);count++;
+  }
+  const v=count>=4?sum/count:0;if(v>score+1e-7||Math.abs(v-score)<1e-7&&Math.abs(k)<Math.abs(lag)){score=v;lag=k;}
+ }
+ const ratios=[];
+ for(let t=Math.max(0,-lag);t<Math.min(T,T-lag);t++)for(let f=0;f<F;f++){
+  const u=A.mag[t*F+f],v=B.mag[(t+lag)*F+f];if(u>A.peak*.035&&v>1e-8)ratios.push(v/u);
+ }
+ const gain=ratios.length?clamp(quantile(ratios,.5),.5,2):1;
+ function difference(start,reference,offset,scale){
+  const out=new Float32Array(len),weight=new Float32Array(len);
+  for(let t=0;t<T;t++){
+   const center=t*hop,ref=t+offset;
+   for(let i=0;i<N;i++){const j=center-N/2+i;re[i]=(j>=0&&j<len?x[start+j]||0:0)*win[i];im[i]=0;}fft();
+   for(let f=0;f<F;f++){
+    // Do not treat unpaired alignment edges as evidence of a difference.
+    const mag=Math.hypot(re[f],im[f]),m=ref>=0&&ref<T?Math.max(0,1-scale*reference.mag[ref*F+f]/Math.max(1e-9,mag)):0;
+    re[f]*=m;im[f]*=m;if(f>0&&f<N/2){re[N-f]*=m;im[N-f]*=m;}
+   }fft(true);
+   for(let i=0;i<N;i++){const j=center-N/2+i;if(j>=0&&j<len){out[j]+=re[i]*win[i];weight[j]+=win[i]**2;}}
+  }
+  for(let j=0;j<len;j++)out[j]/=Math.max(EPS,weight[j]);
+  return out;
+ }
+ const first=x.slice(starts[0],starts[0]+len),second=x.slice(starts[1],starts[1]+len),moreA=difference(starts[0],B,lag,1/gain),moreB=difference(starts[1],A,-lag,gain);
+ const energy=q=>{let v=0;for(const z of q)v+=z*z;return v;};
+ return {a,b,duration:len/SR,similarity:score,lagMs:lag*hop/SR*1000,gain,energyA:energy(moreA)/Math.max(EPS,energy(first)),energyB:energy(moreB)/Math.max(EPS,energy(second)),clips:[first,second,moreA,moreB]};
+}
+
 onmessage=e=>{
  const m=e.data;
  try{
   if(m.kind==='analyze'){state=null;discover(m.samples);}
   else if(m.kind==='preview'){const samples=render(m.id,m.start,m.duration,m.other);postMessage({kind:'preview',request:m.request,id:m.id,start:m.start,other:m.other,samples},[samples.buffer]);}
+  else if(m.kind==='compare'){const c=comparePassages(m.a,m.b,m.duration);postMessage({kind:'compare',request:m.request,...c},c.clips.map(q=>q.buffer));}
   else if(m.kind==='labels'){
    if(!state)throw Error('Layer analysis is not ready.');
    const clips=[],transfer=[];
