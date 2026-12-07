@@ -63,13 +63,14 @@ jobs:
           cat > engine.cjs <<'JS'
           const fs=require('fs'),vm=require('vm');
           const code=fs.readFileSync('Engineering/layer-engine.js','utf8');
-          const f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,render,transcribe,getState:()=>state};')(()=>{});
+          const f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,render,transcribe,templateNotes,F,K,getState:()=>state};')(()=>{});
           const cases=JSON.parse(fs.readFileSync('cases.json'));
           for(const c of cases){
            const buf=fs.readFileSync(c.name+'.f32'),x=new Float32Array(buf.buffer.slice(buf.byteOffset,buf.byteOffset+buf.byteLength));let t=Date.now();
            f.discover(x);const d=Date.now()-t;t=Date.now();const model=f.transcribe();const note=Date.now()-t;
            for(const tr of model.tracks){if(tr.id===-1)continue;const y=f.render(tr.id,0,x.length/16000);fs.writeFileSync(c.name+'-layer'+tr.id+'.f32',Buffer.from(y.buffer));}
-           fs.writeFileSync(c.name+'-model.json',JSON.stringify(model));console.log('ENGINE',JSON.stringify({name:c.name,groups:model.tracks.length,events:model.tracks.reduce((s,t)=>s+t.pitchEvents,0),discoveryMs:d,noteMs:note,renderMs:Date.now()-t-note}));
+           const st=f.getState();model.factors=Array.from({length:f.K},(_,k)=>({k,group:st.groups.find(g=>g.members.includes(k))?.id,notes:f.templateNotes(st.W,k),w:Array.from({length:f.F},(_,j)=>st.W[j*f.K+k])}));
+          fs.writeFileSync(c.name+'-model.json',JSON.stringify(model));console.log('ENGINE',JSON.stringify({name:c.name,groups:model.tracks.length,events:model.tracks.reduce((s,t)=>s+t.pitchEvents,0),discoveryMs:d,noteMs:note,renderMs:Date.now()-t-note}));
           }
           
           JS
@@ -166,6 +167,56 @@ jobs:
           for c in [0,1,2]:
            z=[r for r in rows if r['case'].startswith(f'known-{c}-') and r['fit']=='blind'];print('BY_CASE',c,[(m,len([r for r in z if r['mode']==m]),round(float(np.mean([r['spec'] for r in z if r['mode']==m])),3) if z else None) for m in ['preset','harmonic','conditional']],flush=True)
           print('AUDIT_SECONDS',round(time.perf_counter()-start,2),flush=True)
+          
+          # Reuse original decomposition templates instead of inferring waveform note boundaries.
+          def factor_profile(v,gate):
+           p=np.array(v['w']);f=np.arange(len(p))*sr/2048;notes=sorted(v['notes']['notes'],key=lambda n:-n['weight'])
+           if not notes:return None
+           n=notes[0]['midi'];root=notes[0]['hz']
+           if len(notes)>1 and notes[0]['weight']<gate*notes[1]['weight']:return None
+           ids=sig.find_peaks(p)[0];ids=sorted([i for i in ids if p[i]>.07*p.max() and 28<f[i]<7400],key=lambda i:-p[i])[:20]
+           peaks=[]
+           for i in ids:
+            l,c,r=np.log(np.maximum(p[i-1:i+2],1e-20));den=l-2*c+r;off=np.clip(.5*(l-r)/den,-.5,.5) if den<0 else 0
+            peaks.append(((i+off)*sr/2048/root,float(p[i]/(p.max()+E))))
+           h=np.array([max([a for r,a in peaks if abs(r-k)<max(.045,.018*k)],default=0) for k in range(1,13)]);h/=np.linalg.norm(h)+E
+           mask=np.zeros(len(f),bool)
+           for k in range(1,13):mask|=abs(f-root*k)<max(16,root*k*.02)
+           res=float(np.sum(p[~mask]**2)/(np.sum(p*p)+E))
+           return n,(h,np.ones(12),res,peaks)
+          def render_factor(m,n,L,mode):
+           t=np.arange(L)/sr;p=m['patch'];f=freq(n)
+           env=np.where(t<p['attack'],t/max(.002,p['attack']),p['sustain']+(1-p['sustain'])*np.exp(-3*np.maximum(0,t-p['attack'])/p['decay']))
+           ratios=p.get('partials',list(enumerate(p['harmonics'],1))) if mode=='preset' else m['parts'] if mode=='conditional' and m['res']>.25 and m['parts'] else m['h']
+           return sum(a*np.sin(2*np.pi*r*f*t) for r,a in ratios if r*f<7400)*env
+          for gate in [1.0,1.8,3.0]:
+           facrows=[];realrows=[];count=0;total=0
+           for c in cases:
+            name=c['name'];model=json.load(open(name+'-model.json'));tracks=[t for t in model['tracks'] if t['id']!=-1]
+            groups={t['id']:[p for v in model['factors'] if v['group']==t['id'] and (p:=factor_profile(v,gate)) is not None] for t in tracks}
+            if c['kind']=='known':
+             stems=np.load(name+'-stems.npy').astype(float);ys=[np.fromfile(name+'-layer'+str(t['id'])+'.f32',dtype='float32').astype(float) for t in tracks]
+             for j,truth in enumerate(c['truth']):
+              k=int(np.argmax([score(y,stems[j]) for y in ys]));data=groups[tracks[k]['id']]
+              for e in truth['events']:
+               n=e['midi'];total+=1;cal=[p for p in data if p[0]!=n]
+               if not cal:continue
+               m=fit([p for _,p in cal]);z=cut(stems[j],e);count+=1
+               errs=[distance(render_factor(m,n,len(z),mode),z)[0] for mode in ['preset','harmonic','conditional']]
+               facrows.append(dict(case=name,program=truth['program'],n=n,cal=len(cal),distinct=len(set(p[0] for p in cal)),errs=errs))
+            else:
+             for t in tracks:
+              data=groups[t['id']];errs=[]
+              for n,p in data:
+               cal=[q for q in data if q[0]!=n]
+               if not cal:continue
+               m=fit([p for _,p in cal]);h=p[0];h0=np.array([a for _,a in m['h']]);p0=np.pad(np.abs(m['patch']['harmonics'])[:12],(0,max(0,12-len(m['patch']['harmonics']))))
+               errs.append([1-float(np.dot(h,x)/(np.linalg.norm(h)*np.linalg.norm(x)+E)) for x in [p0,h0]])
+              realrows.append(dict(case=name,layer=t['id'],factors=len(data),pitches=len(set(n for n,p in data)),heldout=len(errs),harmonic_shape_error=np.round(np.mean(errs,axis=0),3).tolist() if errs else None))
+           print('FACTOR_GATE',gate,'covered',count,'total',total,'errors',np.round(np.mean([x['errs'] for x in facrows],axis=0),3).tolist(),flush=True)
+           for cond in ['balanced','quiet-overlap']:
+            z=[x for x in facrows if x['case'].endswith(cond)];print('FACTOR_CONDITION',gate,cond,len(z),np.round(np.mean([x['errs'] for x in z],axis=0),3).tolist(),flush=True)
+           print('FACTOR_REAL',gate,json.dumps(realrows),flush=True)
           
           PY
           python -u audit.py
