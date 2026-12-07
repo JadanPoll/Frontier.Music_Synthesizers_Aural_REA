@@ -608,6 +608,7 @@ onmessage=e=>{
    else postMessage({kind:'phrases',request:m.request,...phraseMatches(state.nav,m.start,4)});
   }
   else if(m.kind==='notes'){postMessage({kind:'notes',request:m.request,...transcribe()});}
+  else if(m.kind==='paletteSample'){const p=synthesize(m.tracks,0,1.5);postMessage({kind:'paletteSample',request:m.request,samples:p.samples},[p.samples.buffer]);}
   else if(m.kind==='synthesize'){const p=synthesize(m.tracks,m.start,m.duration);postMessage({kind:'synthesize',request:m.request,start:m.start,count:p.count,samples:p.samples},[p.samples.buffer]);}
   else if(m.kind==='recReference'){if(!state)throw Error('Layer analysis is not ready.');const samples=m.id===null?state.x.slice(Math.floor(m.start*SR),Math.ceil((m.start+m.duration)*SR)):render(m.id,m.start,m.duration);postMessage({kind:'synthesize',reference:true,request:m.request,start:m.start,samples},[samples.buffer]);}
   else if(m.kind==='compare'){const c=comparePassages(m.a,m.b,m.duration);postMessage({kind:'compare',request:m.request,...c},c.clips.map(q=>q.buffer));}
