@@ -13,3 +13,5 @@
 **B.** Grouping probably contributes to contamination, but decomposition and mask leakage remain plausible. [C-SEP-01/02](../Benchmarks/Separation.md) show a substantial benefit from source-informed factor subsets in independent piano/drum recordings and a counterexample to global tightening in general real music.
 
 **Next question.** Can a human audition the first group's constituents, exclude piano-like components, and recover useful missing rhythm from other groups? A successful trial must keep the perceptible drum decay as well as remove audible piano. Preserve the original grouping, allow rollback and use the human listening comparison as evidence. No claim yet that a refined EastWing version has succeeded. Further classifier changes require independent reference tests and useful latency on Safari.
+
+**Perceptual cross-check:** [C-LISTEN-02](../Benchmarks/Perceptual_Investigation.md) records Gemini's blinded comparison of four matched-level alternatives of 24–36s. It preferred the HPSS transient output. This suggests an audition candidate, not a validated complete percussion stem.
