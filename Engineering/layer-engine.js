@@ -418,12 +418,46 @@ function inferPalette(g,fp,templates){
  let match='triangle',score=-1;for(const [name,v] of Object.entries(patterns)){const c=cosine(h,v);if(c>score){match=name;score=c;}}
  return {match,similarity:Math.max(0,score),tonal,attack,harmonics:Array.from(h)};
 }
+// Optional observed-layer recipe. Persistent components need not be one physical source.
+function learnedRecipe(g,W,templates){
+ const observations=[];
+ for(const k of g.members){
+  const notes=templates[k].notes.slice().sort((a,b)=>b.weight-a.weight),first=notes[0];
+  if(!first||templates[k].tonal<.13||notes[1]&&first.weight<1.8*notes[1].weight)continue;
+  const peaks=[],p=Float64Array.from({length:F},(_,f)=>W[f*K+k]);let max=0;
+  for(let v of p)max=Math.max(max,v);if(max<EPS)continue;
+  for(let f=2;f<F-1;f++)if(p[f]>.07*max&&p[f]>=p[f-1]&&p[f]>p[f+1]){
+   const l=Math.log(Math.max(p[f-1],1e-20)),c=Math.log(Math.max(p[f],1e-20)),r=Math.log(Math.max(p[f+1],1e-20)),d=l-2*c+r;
+   const ratio=(f+(d<0?clamp(.5*(l-r)/d,-.5,.5):0))*SR/N/first.hz;
+   if(ratio>=.25&&ratio<=24)peaks.push([ratio,p[f]/max]);
+  }
+  peaks.sort((a,b)=>b[1]-a[1]);if(peaks.length)observations.push({midi:first.midi,peaks:peaks.slice(0,16)});
+ }
+ if(!observations.length)return null;
+ // One observation per distinct pitch, so repeated templates cannot manufacture corroboration.
+ const distinct=new Map();for(const o of observations)if(!distinct.has(o.midi))distinct.set(o.midi,o);
+ const data=[...distinct.values()],clusters=[];
+ for(const [i,o] of data.entries())for(const [r,a] of o.peaks){
+  const possible=clusters.filter(c=>!c.seen.has(i)&&Math.abs(c.r-r)<=Math.max(.045,.025*r)).sort((x,y)=>Math.abs(x.r-r)-Math.abs(y.r-r));
+  const c=possible[0];if(c){c.values.push([r,a]);c.seen.add(i);c.r=quantile(c.values.map(v=>v[0]),.5);}
+  else clusters.push({r,values:[[r,a]],seen:new Set([i])});
+ }
+ const required=data.length===1?1:Math.max(2,Math.ceil(data.length*.5));
+ let parts=clusters.filter(c=>c.seen.size>=required).map(c=>[c.r,quantile(c.values.map(v=>v[1]),.5)*c.seen.size/data.length]).sort((a,b)=>b[1]-a[1]).slice(0,16);
+ if(!parts.length)return null;
+ const max=parts[0][1];parts=parts.map(([r,a])=>[+r.toFixed(4),+(a/max).toFixed(4)]).sort((a,b)=>a[0]-b[0]);
+ return {kind:'partials',partials:parts,observations:data.length,sourcePitches:data.map(o=>o.midi),method:'pitch-relative spectral peaks; may represent coupled sounds'};
+}
 function noteEvents(series,dt,start,stop){
  const out=[];let top=0;for(const a of series)for(let v of a)top=Math.max(top,v);
  if(top<EPS)return out;
  for(let n=0;n<series.length;n++){const a=series[n];let mx=0;for(let v of a)mx=Math.max(mx,v);if(mx<top*.15)continue;
   const on=Math.max(mx*.30,top*.15),off=on*.55;let begin=-1,peak=0,last=0;
-  function close(t){if(begin<0)return;const x=Math.max(start,(begin-.5)*dt),y=Math.min(stop,(t-.5)*dt);if(y-x>=Math.max(.085,dt*1.35))out.push({midi:n+24,t:x,d:y-x,velocity:clamp(Math.round(40+50*Math.sqrt(peak/top)),25,100)});begin=-1;peak=0;}
+  function close(t){if(begin<0)return;const x=Math.max(start,(begin-.5)*dt),y=Math.min(stop,(t-.5)*dt);if(y-x>=Math.max(.085,dt*1.35)){
+   // Activation-derived held-note envelope, not independently recovered ADSR.
+   const contour=Array.from({length:12},(_,i)=>{const pos=clamp((x+(y-x)*i/11)/dt,0,a.length-1),j=Math.floor(pos),k=Math.min(a.length-1,j+1);return (a[j]*(1-(pos-j))+a[k]*(pos-j))/Math.max(EPS,peak);}).map(v=>+clamp(v,0,1).toFixed(3));
+   out.push({midi:n+24,t:x,d:y-x,velocity:clamp(Math.round(40+50*Math.sqrt(peak/top)),25,100),contour});
+  }begin=-1;peak=0;}
   for(let t=0;t<=a.length;t++){const v=t<a.length?a[t]:0;
    if(t*dt<start-dt||t*dt>stop+dt){if(begin>=0)close(t);continue;}
    if(begin<0&&v>=on){begin=t;peak=v;last=v;}
@@ -448,7 +482,7 @@ function transcribe(){
   // No invented pitches for diffuse spectral factors: only distinct transients.
   const hits=[];let last=-Infinity;
   if(max>EPS){for(let t=1;t<T;t++){const rise=(noise[t]-noise[t-1])/max;if(rise>.20&&noise[t]>=max*.18&&t*dt-last>=.12){hits.push({midi:42,t:t*dt,d:.085,velocity:clamp(Math.round(45+42*Math.sqrt(noise[t]/max)),30,90),noise:true});last=t*dt;}}}
-  tracks.push({id:g.id,events:[...events,...hits].sort((a,b)=>a.t-b.t),palette,templates:g.members.map(k=>({factor:k,...templates[k]})),pitchEvents:events.length,noiseEvents:hits.length});
+  tracks.push({id:g.id,events:[...events,...hits].sort((a,b)=>a.t-b.t),palette,recipe:learnedRecipe(g,W,templates),templates:g.members.map(k=>({factor:k,...templates[k]})),pitchEvents:events.length,noiseEvents:hits.length});
  }
  // Supplement missing unpitched activity using measured broadband novelty.
  // It is a separate unassigned cue, never evidence of a particular instrument.
@@ -484,13 +518,25 @@ function synthesize(tracks,from,duration){
   const a=Math.max(0,Math.floor((e.t-from)*SR)),b=Math.min(len,Math.ceil((noteEnd+tail-from)*SR));
   const hz=440*2**((e.midi-69)/12),vol=(e.velocity/127)*mixScale*(tr.gain??1),tab=p.kind==='tone'?table(p,e.midi):null;
   const att=Math.max(.002,p.attack),dec=Math.max(.005,p.decay),sustain=p.sustain;
-  function envelope(t){return t<att?t/att:sustain+(1-sustain)*Math.exp(-3*(t-att)/dec);}
+  const contour=tr.preserveEnvelope&&!e.noise&&e.contour?.length>1?e.contour:null;
+  function envelope(t){
+   if(!contour)return t<att?t/att:sustain+(1-sustain)*Math.exp(-3*(t-att)/dec);
+   const q=clamp(t/Math.max(.001,e.d),0,1)*(contour.length-1),j=Math.floor(q),v=contour[j]*(1-(q-j))+contour[Math.min(j+1,contour.length-1)]*(q-j);
+   return v*Math.min(1,t/.005);
+  }
+  // General partial synthesis, including subharmonics and inharmonic ratios.
+  const phase=p.kind==='partials'?(p.partials||[]).filter(([r,v])=>r>0&&r*hz<SR*.47&&Number.isFinite(v)).map(([r,v])=>{
+   const omega=2*Math.PI*r*hz/SR,t0=Math.max(0,from+a/SR-e.t),angle=2*Math.PI*r*hz*t0;
+   return {a:v,s:Math.sin(angle),c:Math.cos(angle),ds:Math.sin(omega),dc:Math.cos(omega)};
+  }):null;
+  const partialNorm=phase?Math.max(EPS,phase.reduce((s,q)=>s+Math.abs(q.a),0)):1;
   const held=envelope(e.d);
   for(let i=a;i<b;i++){
    const t=from+i/SR-e.t;if(t<0)continue;
    const env=t<e.d?envelope(t):held*Math.max(0,1-(t-e.d)/tail);
    let v=0;
    if(p.kind==='noise'){seed=(Math.imul(seed,1664525)+1013904223)>>>0;v=seed/2147483648-1;}
+   else if(phase){for(const q of phase){v+=q.a*q.s;const s=q.s*q.dc+q.c*q.ds;q.c=q.c*q.dc-q.s*q.ds;q.s=s;}v/=partialNorm;}
    else if(p.kind==='bell'){let norm=0;for(const [ratio,amp] of p.partials||[]){if(hz*ratio<SR*.47){v+=amp*Math.sin(2*Math.PI*hz*ratio*t)*Math.exp(-t*ratio*.9);norm+=Math.abs(amp);}}v/=Math.max(1,norm);}
    else{const q=(t*hz%1)*SIZE,j=Math.floor(q);v=tab[j]*(1-(q-j))+tab[(j+1)%SIZE]*(q-j);}
    out[i]+=v*env*vol;
