@@ -15,6 +15,8 @@ The central question is whether our intermediate representations make music more
 | Can transformed passages be found without MIDI? | Yes conditionally; cheap ordered chroma, scale and rotation. | [C-MOTIF-01](Musical_Instructions.md#c-motif-01--ordered-chroma-is-cheap-but-similarity-is-not-melody-identity) |
 | Can we learn a reusable timbre? | Sparse partials and articulation are useful, but source/note acquisition limits accuracy. | [C-SYN-01/02](Synthesis_Recipes.md) |
 
+| Can audio-capable LLM listening help? | Coarse recognition and comparative critique show promise; balance, identity and true fidelity remain unverified. | [C-LISTEN-01/02](Perceptual_Investigation.md) |
+
 ## Oracle landscape
 
 | Reference | Ground truth and most consequential use | Status |
