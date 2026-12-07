@@ -1,4 +1,4 @@
-name: Ice Sewer negative-anchor mechanism probe
+name: Ice Sewer event-local resonance recovery
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -51,9 +51,37 @@ jobs:
           def hpss(m):
            from scipy.ndimage import median_filter
            z=stft(m); p=abs(z); h=median_filter(p,size=(1,31)); v=median_filter(p,size=(17,1)); return inv(z*v*v/np.maximum(h*h+v*v,eps),len(m))
+          def local_candidates(m,anchor):
+           from scipy.ndimage import percentile_filter, maximum_filter1d, gaussian_filter1d
+           z=stft(m); p=abs(z)**2; az=stft(anchor); a=abs(az)**2
+           # Existing HPSS identifies transient evidence. No reference drum waveform is used by any candidate.
+           from scipy.ndimage import median_filter
+           mag=abs(z); h=median_filter(mag,size=(1,31)); v=median_filter(mag,size=(17,1))
+           hp=v*v/np.maximum(h*h+v*v,eps)
+           # Local low-quantile power estimates suppress continuous accompaniment without requiring phase identity.
+           local=percentile_filter(p,percentile=25,size=(1,39),mode='nearest')
+           valid=a>max(a.max()*.001,eps); gain=float(np.clip(np.quantile(p[valid]/np.maximum(a[valid],eps),.3),.1,10))
+           am=np.clip(1-gain*a/np.maximum(p,eps),0,1)
+           lm=np.clip(1-local/np.maximum(p,eps),0,1)
+           # Short positive spectral flux from the transient output; derive event intervals from mixture alone.
+           flux=np.r_[0,np.maximum(np.diff(np.log1p(1000*mag*np.sqrt(hp)),axis=1),0).sum(0)]
+           scale=np.median(flux)+eps
+           peaks,_=signal.find_peaks(flux,prominence=1.5*scale,distance=5)
+           gate=np.zeros(p.shape[1])
+           for t in peaks:
+            start=max(0,t-2); end=min(len(gate),t+32)
+            gate[start:end]=np.maximum(gate[start:end],np.exp(-np.maximum(np.arange(start,end)-t,0)/12))
+           gate=gaussian_filter1d(gate,1)
+           low=1/(1+(np.fft.rfftfreq(N,1/sr)/220)**4)
+           # Composable additions to the existing transient mask; never add the same energy twice.
+           masks={'local':lm,'aligned_local':np.minimum(am,lm),'hp_plus_anchor':hp+(1-hp)*am*low[:,None]*gate[None,:],
+                  'hp_plus_local':hp+(1-hp)*lm*low[:,None]*gate[None,:],
+                  'hp_plus_both':hp+(1-hp)*np.minimum(am,lm)*low[:,None]*gate[None,:],
+                  'hp_plus_ungated':hp+(1-hp)*lm*low[:,None]}
+           return {k:inv(z*np.clip(v,0,1),len(m)) for k,v in masks.items()}
           def compare(m,anchor):
            a,g=subtract(m,anchor,'stationary'); b,j=subtract(m,anchor,'aligned')
-           return {'HPSS':hpss(m),'stationary':a,'aligned':b}, {'stationary':g,'aligned':j}
+           return {'HPSS':hpss(m),'stationary':a,'aligned':b,**local_candidates(m,anchor)}, {'stationary':g,'aligned':j}
           # Hold out the second B-root block as the accompaniment. Its absence of drums is a listening hypothesis.
           # Use actual independent recorded drum stems; no fitted parameters from target stems.
           anchor=x[:4*sr]; organ=x[4*sr:8*sr]
@@ -71,10 +99,10 @@ jobs:
             rows.append({'recording':name,'drum_to_organ_db':ratio,'scores':results,'estimated_power_gain':g})
             print('REFERENCE',json.dumps(rows[-1]))
           ys,g=compare(organ,anchor); print('NEGATIVE',json.dumps({k:round(db((rms(v)/rms(organ))**2),2) for k,v in ys.items()}))
-          for k in ['HPSS','stationary','aligned']:
+          for k in rows[0]['scores']:
            print('MEDIAN',k,json.dumps({m:round(float(np.median([r['scores'][k][m] for r in rows])),3) for m in rows[0]['scores'][k]}))
           # Actual 24–36s piece spans A, G, then B roots, use corresponding 4s intro windows.
-          out={k:[] for k in ['HPSS','stationary','aligned']}
+          out={k:[] for k in rows[0]['scores']}
           for t in [24,28,32]:
            a=t%16;m=x[t*sr:(t+4)*sr];a=x[a*sr:(a+4)*sr];ys,g=compare(m,a)
            for k,y in ys.items():out[k].append(y)
@@ -88,10 +116,10 @@ jobs:
            with wave.open(str(p/(name+'.wav')),'wb') as f:
             f.setparams((1,2,sr,0,'NONE','not compressed'));f.writeframes(np.rint(y*gain*32767).astype('<i2').tobytes())
           save('reference',mix)
-          for letter,k in zip('ABC',['aligned','HPSS','stationary']):save(letter,out[k])
+          for k,y in out.items():save(k,y)
           (p/'ANSWER_KEY.json').write_text(json.dumps({'A':'aligned anchor','B':'HPSS','C':'stationary anchor','gain':gain,'rows':rows},indent=2))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: ice-negative-anchor-auditions
+          name: ice-event-local-auditions
           path: ice_anchor/
