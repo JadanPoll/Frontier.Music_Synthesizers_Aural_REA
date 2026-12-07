@@ -1,4 +1,4 @@
-name: Blind delay-evidence regime routing
+name: Independent composition end-to-end recomposition audit
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -6,202 +6,137 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
+  compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     env:
       OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 83ddd9fedc70fdb286d1ba1bbed7fb85058960d0
-      - name: Install sampled instruments
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Acquire individual aligned audio MIDI pairs
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libfluidsynth3 fluid-soundfont-gm
-          python -m pip install -q numpy scipy pyfluidsynth imageio-ffmpeg
-      - name: Test delay evidence and onset versus tail routing
-        run: |
+          python -m pip install -q 'numpy<2' scipy pretty_midi imageio-ffmpeg pyyaml
           python - <<'PY'
-          import numpy as np, scipy.signal as sig, subprocess,json,pathlib,fluidsynth,imageio_ffmpeg
-          sr=16000;hop=160;dt=hop/sr;eps=1e-12
+          import pathlib,json,subprocess,concurrent.futures, numpy as np, pretty_midi, imageio_ffmpeg, yaml
+          from scipy.io import wavfile
+          base='https://huggingface.co/datasets/J1mmymm/MIMuT_Data_v2/resolve/main/data/Slakh2100_redux/train/'
+          ids=[1,6,11,16];sr=16000
           ff=imageio_ffmpeg.get_ffmpeg_exe()
-          def decode(p):return np.frombuffer(subprocess.check_output([ff,'-v','error','-i',p,'-ac','1','-ar',str(sr),'-f','f32le','-']),dtype='<f4').astype(float)
-          def rms(y):return float(np.sqrt(np.mean(y*y)))
-          def spec(y,N=2048):return sig.stft(y,fs=sr,nperseg=N,noverlap=N-hop)
-          x=decode('Database/Ice_Sewer_v3.mp3')
-          f,t,z=spec(x);p=abs(z)**2
-          def flux(lo,hi):
-           a=np.log1p(1500*abs(z[(f>=lo)&(f<hi)]))
-           return np.r_[0,np.maximum(np.diff(a,axis=1),0).sum(0)]
-          bands={'low':flux(30,180),'mid':flux(180,1800),'high':flux(1800,7500)}
-          # Landmark audit: fixed intervals from prior decoded arrangement, no tuning to Gemini timings.
-          for lo,hi in [(1,15),(17,32),(33,47),(48,62),(65,80),(81,96),(104,110),(113,119)]:
-           ix=(t>=lo)&(t<hi);row={}
-           for name,a in bands.items():
-            b=a[ix];b=b-b.mean();ac=sig.correlate(b,b,mode='full')[len(b)-1:];ac/=max(ac[0],eps)
-            ps,_=sig.find_peaks(ac);ps=ps[(ps>=9)&(ps<=100)]
-            best=sorted(ps,key=lambda k:ac[k],reverse=True)[:3]
-            # Test common grid at 105 BPM and its subdivisions, without assuming the meter.
-            grid=[]
-            for div in [1,2,4]:
-             period=60/105/div
-             w=np.maximum(a[ix]-np.median(a[ix]),0);v=np.dot(w,np.exp(2j*np.pi*t[ix]/period))/max(w.sum(),eps)
-             grid.append([div,round(float(abs(v)),3),round(float(np.angle(v)/(2*np.pi)*period),4)])
-            row[name]={'ac_peaks':[[round(float(k*dt),3),round(float(ac[k]),3)] for k in best],'grid':grid}
-           print('LANDMARK',lo,hi,json.dumps(row),flush=True)
-          for at in [100,102,103,104,105,106,107,108,109,110,111,112,114,116,118]:
-           ix=(t>=at)&(t<at+.5);v=p[:,ix].mean(1);low=(f>=30)&(f<=220)
-           print('BOOM',at,json.dumps({'low_rms_proxy_db':round(float(10*np.log10(max(v[low].sum(),eps))),2),'low_centroid':round(float(np.dot(f[low],v[low])/max(v[low].sum(),eps)),2),'low_peak':round(float(f[low][np.argmax(v[low])]),2)}),flush=True)
-          # Sample-based event-versus-tail test. Pitch inventory and patch prototypes supplied as
-          # controls, while evaluation event times/counts unknown to all candidates.
-          fs=fluidsynth.Synth(gain=.65,samplerate=float(sr));sf=fs.sfload('/usr/share/sounds/sf2/FluidR3_GM.sf2')
-          fs.set_reverb(0,0,0,0);fs.set_chorus(0,0,0,0)
-          notes=[60,64,67,72,76]
-          programs=[9,11,14,16,24]
-          def render(p,n,v,d):
-           fs.all_sounds_off(0);fs.program_select(0,sf,0,p);fs.noteon(0,n,v)
-           a=fs.get_samples(round(d*sr)).reshape(-1,2).mean(1)/32768.
-           fs.noteoff(0,n);b=fs.get_samples(round((1.6-d)*sr)).reshape(-1,2).mean(1)/32768.
-           return np.r_[a,b]
-          def put(y,w,t,scale=1):
-           i=round(t*sr);n=min(len(w),len(y)-i)
-           if n>0:y[i:i+n]+=scale*w[:n]
-          def echo(y,wet):
-           if not wet:return y.copy()
-           out=y.copy()
-           for delay,g in [(0.19,.60),(.38,.34),(.57,.19)]:
-            k=round(delay*sr);out[k:]+=g*y[:-k]
+          def fetch(url,p):
+           subprocess.run(['curl','-fLsS','--retry','1','--max-time','100','-o',str(p),url],check=True)
+          def prepare(i):
+           name=f'Track{i:05d}';p=pathlib.Path(name);p.mkdir(exist_ok=True)
+           for k in ['all_src.mid','mix.flac','metadata.yaml']:fetch(base+name+'/'+k,p/k)
+           pm=pretty_midi.PrettyMIDI(str(p/'all_src.mid'))
+           x=np.frombuffer(subprocess.check_output([ff,'-v','error','-i',str(p/'mix.flac'),'-ss','8','-t','20','-ac','1','-ar','16000','-f','f32le','-']),dtype='<f4').copy()
+           assert len(x)==20*sr,(name,len(x))
+           x.tofile(name+'.f32')
+           refs=[dict(t=float(n.start-8),d=float(n.end-n.start),midi=int(n.pitch),velocity=int(n.velocity),program=int(inst.program)) for inst in pm.instruments if not inst.is_drum for n in inst.notes if 8<=n.start<28 and n.end<=28]
+           # Raw MIDI pitch is primary; Slakh bass octave convention is evaluated separately.
+           bass=[dict(n,midi=n['midi']-12) if 32<=n['program']<=39 else n for n in refs]
+           print('DATA',name,len(refs),len(pm.instruments),flush=True)
+           return dict(name=name,truth=refs,bass_adjusted=bass,duration=20)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:cases=list(pool.map(prepare,ids))
+          json.dump(cases,open('cases.json','w'))
+          PY
+      - name: Actual production transcriber
+        run: |
+          cat > engine.cjs <<'JS'
+          const fs=require('fs'),code=fs.readFileSync('Engineering/layer-engine.js','utf8'),f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,transcribe,synthesize,getState:()=>state};')(()=>{});
+          for(const c of JSON.parse(fs.readFileSync('cases.json'))){
+           const b=fs.readFileSync(c.name+'.f32'),x=new Float32Array(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength));let t=Date.now();
+           f.discover(x);let m=f.transcribe();
+           fs.writeFileSync(c.name+'-engine.json',JSON.stringify(m.tracks.flatMap(t=>t.events.filter(e=>!e.noise))));
+           console.log('ENGINE',c.name,Date.now()-t,m.tracks.length);
+          }
+          JS
+          node engine.cjs
+      - name: Compare established transcription model and reference instructions
+        run: |
+          python -m pip install -q 'basic-pitch==0.4.0' 'librosa>=0.10,<0.12'
+          python - <<'PY'
+          import json,numpy as np
+          from scipy.io import wavfile
+          from scipy.optimize import linear_sum_assignment
+          from basic_pitch.inference import predict,Model
+          from basic_pitch import ICASSP_2022_MODEL_PATH
+          from collections import defaultdict
+          model=Model(ICASSP_2022_MODEL_PATH)
+          def dedup(es,tol=.05):
+           out=[]
+           for e in sorted(es,key=lambda e:(e['midi'],e['t'])):
+            if out and e['midi']==out[-1]['midi'] and abs(e['t']-out[-1]['t'])<=tol:
+             if e['d']>out[-1]['d']:out[-1]=e
+            else:out.append(e)
            return out
-          def mag(y):return abs(spec(y)[2])
-          def activation(W,V):
-           # Nonnegative fit, not independent frequency-bin picking.
-           G=W.T@W; B=W.T@V
-           H=np.maximum(B,eps)
-           for _ in range(60):H*=B/np.maximum(G@H,eps)
-           return H
-          def match(truth,est):
-           hits=[]
-           for n in notes:
-            a=[t for p,t in truth if p==n];b=[t for p,t in est if p==n]
-            pairs=sorted((abs(t-u),i,j) for i,t in enumerate(a) for j,u in enumerate(b) if abs(t-u)<=.055)
-            I=set();J=set()
-            for e,i,j in pairs:
-             if i not in I and j not in J:I.add(i);J.add(j);hits.append(e)
-           return len(hits),len(est),len(truth)
-          def baseline(H,threshold):
-           events=[]
-           for i,h in enumerate(H):
-            flux=np.maximum(np.diff(h,prepend=0),0)
-            peaks,_=sig.find_peaks(flux,prominence=threshold*max(flux.max(),eps),distance=9)
-            for k in peaks:
-             if h[k:k+6].max()>=.08*max(h.max(),eps):events.append((notes[i],float(k*dt)))
-           return events
-          def pursuit(H,K,threshold):
-           # Matched pursuit on nonnegative activation sequences. Candidate impulse responses
-           # start 60ms before nominal attack because centered STFT spreads the onset.
-           events=[]
-           for i,h in enumerate(H):
-            kernel=K[i]; norm=np.dot(kernel,kernel)
-            if norm<eps or h.max()<eps:continue
-            # Peak-normalized kernel; threshold is relative to candidate activation maximum.
-            residual=h.copy();used=[]
-            for _ in range(40):
-             corr=sig.correlate(residual,kernel,mode='full')[len(kernel)-1:len(kernel)-1+len(h)]
-             # Boundary incomplete kernels can exaggerate gains; avoid last 150ms.
-             corr[-15:]=0
-             for k in used:corr[max(0,k-8):k+9]=0
-             k=int(np.argmax(corr));a=max(0,corr[k]/norm)
-             if a<threshold*h.max():break
-             length=min(len(kernel),len(h)-k);residual[k:k+length]-=a*kernel[:length]
-             used.append(k);events.append((notes[i],float(k*dt+.06)))
-           return events
-          from scipy.ndimage import median_filter
-          # Detect a common delayed replica in exposed attacks, without knowing delay or effect flag.
-          # Use signed, pre-emphasized waveform similarity; true common delay should recur at
-          # the same lag across different pitches, unlike ordinary oscillation cycles.
-          def delayed(y,delay,gain):
-           if not delay:return y.copy()
-           out=y.copy()
-           for j in [1,2,3]:
-            k=round(j*delay*sr)
-            if k<len(y):out[k:]+=gain**j*y[:-k]
-           return out
-          def echo_evidence(exposures):
-           curves=[]
-           for y in exposures:
-            v=np.diff(y,prepend=0)
-            a=round(.20*sr); b=a+round(.045*sr)
-            q=v[a:b]; q=q-q.mean()
-            curve=sig.correlate(v[a:],q,mode='valid',method='fft')/max(np.dot(q,q),eps)
-            curve=curve[:round(.40*sr)+1]
-            curves.append(curve)
-           c=np.median(curves,axis=0)
-           # Discount broad correlation due to ringing; seek sharp reproducible lag.
-           novelty=c-median_filter(c,size=161)
-           lo=round(.075*sr); hi=round(.35*sr)
-           idx=lo+int(np.argmax(novelty[lo:hi]))
-           return float(novelty[idx]),float(idx/sr)
-          def result(rs,k):
-           a,b,c=np.sum([r['scores'][k] for r in rs],axis=0)
-           return {'tp':int(a),'pred':int(b),'truth':int(c),'f1':round(float(2*a/max(b+c,1)),3),'precision':round(float(a/max(b,1)),3),'recall':round(float(a/max(c,1)),3)}
+          def score(a,b):
+           a=[e for e in a if .15<=e['t']<19.5 and e['t']+e['d']<19.9]
+           b=[e for e in b if .15<=e['t']<19.5 and e['t']+e['d']<19.9]
+           hit=0;off=0
+           for p in set(e['midi'] for e in a+b):
+            x=[e for e in a if e['midi']==p];y=[e for e in b if e['midi']==p]
+            if not x or not y:continue
+            d=abs(np.array([e['t'] for e in x])[:,None]-np.array([e['t'] for e in y]))
+            i,j=linear_sum_assignment(np.where(d<=.075,d,1e6));v=d[i,j]<=.075
+            hit+=int(v.sum());off+=int(sum(abs(x[u]['t']+x[u]['d']-y[w]['t']-y[w]['d'])<=max(.05,.2*y[w]['d']) for u,w in zip(i[v],j[v])))
+           return [hit,len(a),len(b),off]
+          def stats(v):
+           a,b,c,o=v;return dict(tp=int(a),pred=int(b),truth=int(c),f1=round(2*a/max(b+c,1),3),offset_f1=round(2*o/max(b+c,1),3))
           rows=[]
-          # Equal dry, weak echo, strong echo with two unseen delay values, and
-          # mismatched context (exposed events dry, evaluation phrase wet).
-          conditions=[('dry',0,0,0,0),('weak',.13,.25,.13,.25),('strong',.19,.60,.19,.60),('offgrid',.27,.60,.27,.60),('mismatch',.19,.60,0,0)]
-          for p in programs:
-           cal=[]
-           for n in notes:
-            a=np.zeros(2*sr);put(a,render(p,n,68,.20),.20);cal.append(a)
-           W=np.stack([np.sqrt(np.mean(mag(a)[:,20:38]**2,axis=1)) for a in cal],axis=1)
-           W/=np.maximum(np.linalg.norm(W,axis=0),eps)
-           for name,delay,gain,caldelay,calgain in conditions:
-            exposed=[delayed(a,caldelay,calgain) for a in cal]
-            ev,lag=echo_evidence(exposed)
-            K=[]
-            for i,a in enumerate(exposed):
-             h=activation(W,mag(a))[i,14:145];K.append(h/max(h.max(),eps))
-            print('EVIDENCE',json.dumps({'program':p,'condition':name,'score':ev,'estimated_lag':lag,'calibration_lag':caldelay}),flush=True)
-            for spacing in [.19,.38]:
-             for duration in [.12,.48]:
-              for pad in [False,True]:
-               y=np.zeros(7*sr);truth=[]
-               seq=[60,67,64,72,67,67,76,64,60,72,72,64,76,67,60,60]
-               for i,n in enumerate(seq):
-                t0=.30+i*spacing;put(y,render(p,n,80+(i%4)*5,duration),t0,1.);truth.append((n,t0))
-               y=delayed(y,delay,gain)
-               if pad:
-                for t0,n in [(.10,48),(1.7,55),(3.3,52)]:
-                 q=render(19 if p!=19 else 16,n,74,1.2);put(y,q,t0,.7*rms(y)/max(rms(q),eps))
-               H=activation(W,mag(y));pred={}
-               for th in [.12,.22,.35]:
-                pred['flux_'+str(th)]=match(truth,baseline(H,th))
-                pred['tail_'+str(th)]=match(truth,pursuit(H,K,th))
-               rows.append({'program':p,'condition':name,'spacing':spacing,'duration':duration,'pad':pad,'evidence':ev,'lag':lag,'scores':pred})
-          # Choose thresholds on OTHER programs. Evaluate separately by acoustic regime.
-          methods=['flux','tail','routed','oracle_regime']
-          keys=list(rows[0]['scores'])
-          selected={k:[] for k in methods}
-          for p in programs:
-           tr=[r for r in rows if r['program']!=p];te=[r for r in rows if r['program']==p]
-           fkey=max([k for k in keys if k.startswith('flux_')],key=lambda k:result(tr,k)['f1'])
-           tkey=max([k for k in keys if k.startswith('tail_')],key=lambda k:result([r for r in tr if r['condition'] in ['weak','strong','offgrid']],k)['f1'])
-           def route(r,threshold):return tkey if r['evidence']>=threshold else fkey
-           def train_score(threshold):
-            rr=[{'scores':{'z':r['scores'][route(r,threshold)]}} for r in tr]
-            return result(rr,'z')['f1']
-           threshold=max([.015,.03,.05,.08,.12,.18,.25,.4,.6,2.],key=train_score)
-           print('ROUTER',json.dumps({'heldout_program':p,'threshold':threshold,'flux':fkey,'tail':tkey}),flush=True)
-           for r in te:
-            choices={'flux':fkey,'tail':tkey,'routed':route(r,threshold),'oracle_regime':tkey if r['condition'] in ['weak','strong','offgrid'] else fkey}
-            for k,v in choices.items():selected[k].append({**r,'scores':{'chosen':r['scores'][v]},'used_tail':v.startswith('tail')})
-          for k,rs in selected.items():
-           for condition in ['all',*[c[0] for c in conditions]]:
-            q=rs if condition=='all' else [r for r in rs if r['condition']==condition]
-            print('RESULT',k,condition,json.dumps({**result(q,'chosen'),'routed_to_tail':sum(r['used_tail'] for r in q),'cases':len(q)}),flush=True)
-          pathlib.Path('regime-routing.json').write_text(json.dumps({'rows':rows,'selected':selected},indent=2))
+          for c in json.load(open('cases.json')):
+           n=c['name'];x=np.fromfile(n+'.f32','float32');wavfile.write('bp-input.wav',16000,x/max(1.,float(abs(x).max())))
+           def bp(**kwargs):
+            _,_,events=predict('bp-input.wav',model,**kwargs)
+            return [dict(t=float(a),d=float(b-a),midi=int(p),velocity=int(v*127)) for a,b,p,v,_ in events]
+           engine=json.load(open(n+'-engine.json'))
+           choices={'engine_raw':engine,'engine_dedup':dedup(engine),'basic_pitch':dedup(bp()),'basic_pitch_strict':dedup(bp(onset_threshold=.6,frame_threshold=.45,minimum_note_length=80,melodia_trick=False))}
+           for ref in ['truth','bass_adjusted']:
+            truth=dedup(c[ref])
+            for k,a in choices.items():
+             v=score(a,truth);rows.append(dict(song=n,ref=ref,method=k,counts=v));print('NOTES',n,ref,k,json.dumps(stats(v)),flush=True)
+           json.dump({'truth':dedup(c['truth']),'bass_adjusted':dedup(c['bass_adjusted']),**choices},open(n+'-compare.json','w'))
+          for ref in ['truth','bass_adjusted']:
+           for k in choices:
+            v=np.sum([r['counts'] for r in rows if r['ref']==ref and r['method']==k],axis=0).tolist();print('TOTAL',ref,k,json.dumps(stats(v)),flush=True)
+          json.dump(rows,open('end-to-end-results.json','w'))
+          PY
+      - name: Same-palette recomposition audit
+        run: |
+          cat > synth.cjs <<'JS'
+          const fs=require('fs'),code=fs.readFileSync('Engineering/layer-engine.js','utf8'),f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {synthesize};')(()=>{});
+          const pp=JSON.parse(fs.readFileSync('MIDI_Pallete/palette.json','utf8')).patches,patch=pp.find(p=>p.id==='pulse');
+          for(const c of JSON.parse(fs.readFileSync('cases.json'))){
+           const m=JSON.parse(fs.readFileSync(c.name+'-compare.json'));
+           for(const [k,events] of Object.entries(m)){
+            const y=f.synthesize([{patch,events}],0,c.duration).samples;
+            fs.writeFileSync(c.name+'-'+k+'.f32',Buffer.from(y.buffer));
+           }
+          }
+          JS
+          node synth.cjs
+          python - <<'PY'
+          import json,numpy as np
+          from scipy.signal import stft
+          def chroma(y):
+           f,t,z=stft(y,16000,nperseg=2048,noverlap=1536)
+           m=(f>=55)&(f<4000);pc=np.round(69+12*np.log2(f[m]/440)).astype(int)%12
+           return np.array([(abs(z[m][pc==i])**2).sum(0) for i in range(12)])
+          def read(n,k):return np.fromfile(n+'-'+k+'.f32','float32')
+          for c in json.load(open('cases.json')):
+           n=c['name']
+           for ref in ['truth','bass_adjusted']:
+            b=chroma(read(n,ref));v=np.linalg.norm(b,axis=0);active=v>v.max()*.01
+            for k in ['engine_raw','engine_dedup','basic_pitch','basic_pitch_strict']:
+             a=chroma(read(n,k));s=(a*b).sum(0)/(np.linalg.norm(a,axis=0)*v+1e-12)
+             print('RECOMPOSITION',n,ref,k,round(float(np.mean(s[active])),3),flush=True)
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: regime-routing-metrics
-          path: regime-routing.json
+          name: end-to-end-metrics
+          path: end-to-end-results.json
