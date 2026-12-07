@@ -368,11 +368,95 @@ function comparePassages(a,b,duration=4){
  return {a,b,duration:len/SR,similarity:score,lagMs:lag*hop/SR*1000,gain,energyA:energy(moreA)/Math.max(EPS,energy(first)),energyB:energy(moreB)/Math.max(EPS,energy(second)),clips:[first,second,moreA,moreB]};
 }
 
+// Recomposition uses the learned factor templates and their activations.
+// It intentionally exposes a rough note-event approximation, not a score.
+function templateNotes(W,k){
+ const hz=SR/N,p=new Float64Array(F);let peak=0;
+ for(let f=1;f<F;f++){p[f]=W[f*K+k];peak=Math.max(peak,p[f]);}
+ const peaks=[];
+ for(let f=2;f<F-1;f++)if(p[f]>.035*peak&&p[f]>=p[f-1]&&p[f]>p[f+1]){
+  const l=Math.log(Math.max(p[f-1],1e-20)),c=Math.log(Math.max(p[f],1e-20)),r=Math.log(Math.max(p[f+1],1e-20)),d=l-2*c+r;
+  peaks.push({hz:(f+(d<0?clamp(.5*(l-r)/d,-.5,.5):0))*hz,amp:p[f],left:p[f]});
+ }
+ peaks.sort((a,b)=>b.amp-a.amp);peaks.length=Math.min(peaks.length,48);
+ const total=peaks.reduce((s,p)=>s+p.amp*p.amp,0),notes=[];
+ for(let pass=0;pass<4;pass++){
+  const roots=[];for(const p of peaks.slice(0,20))if(p.left>=.06*peak)for(let h=1;h<=4;h++){
+   const root=p.hz/h;if(root>=32&&root<=2100)roots.push(root);
+  }
+  let best=null;
+  for(const root of roots){
+   let score=0,fund=0,count=0,parts=[],power=0;
+   for(const p of peaks){if(p.left<.035*peak)continue;const h=Math.max(1,Math.round(p.hz/root)),err=Math.abs(p.hz-h*root);
+    if(h>16||err>Math.max(hz*.45,p.hz*.012))continue;
+    if(h===1)fund=Math.max(fund,p.left);count++;parts.push(p);score+=p.left*p.left/Math.sqrt(h);power+=p.left*p.left;
+   }
+   // A missing fundamental is only admissible with several independent harmonics.
+   if(fund<.08*peak&&count<3)continue;
+   if(power<Math.max(total*.035,peak*peak*.035))continue;
+   if(!best||score>best.score)best={root,score,parts,power,fund};
+  }
+  if(!best)break;
+  const midi=Math.round(69+12*Math.log2(best.root/440));
+  if(midi>=24&&midi<=96&&!notes.some(n=>n.midi===midi))notes.push({midi,weight:Math.sqrt(best.power),hz:best.root});
+  for(const p of best.parts)p.left=0;
+ }
+ const explained=total?notes.reduce((s,n)=>s+n.weight*n.weight,0)/total:0;
+ let spectralTotal=0,spectralPeak=0;
+ for(let f=1;f<F;f++){spectralTotal+=p[f]*p[f];spectralPeak=Math.max(spectralPeak,p[f]*p[f]);}
+ const tonal=explained*(total/Math.max(EPS,spectralTotal));
+ return {notes,tonal:clamp(tonal,0,1),concentration:spectralPeak/Math.max(EPS,spectralTotal)};
+}
+function inferPalette(g,fp,templates){
+ let h=new Float64Array(12),tonal=0,weight=0,attack=0;
+ for(let k of g.members){const p=fp[k],w=p.a.reduce((s,v)=>s+v,0);weight+=w;tonal+=templates[k].tonal*w;attack+=p.feature[14]*w;for(let i=0;i<12;i++)h[i]+=p.feature[i]*w;}
+ for(let i=0;i<12;i++)h[i]/=Math.max(EPS,weight);
+ tonal/=Math.max(EPS,weight);attack/=Math.max(EPS,weight);
+ const patterns={sine:[1,0,0,0,0,0,0,0,0,0,0,0],triangle:Array.from({length:12},(_,i)=>i%2===0?1/(i+1)**2:0),pulse:Array.from({length:12},(_,i)=>i%2===0?1/(i+1):0),saw:Array.from({length:12},(_,i)=>1/(i+1))};
+ let match='triangle',score=-1;for(const [name,v] of Object.entries(patterns)){const c=cosine(h,v);if(c>score){match=name;score=c;}}
+ return {match,similarity:Math.max(0,score),tonal,attack};
+}
+function noteEvents(series,dt,start,stop){
+ const out=[];let top=0;for(const a of series)for(let v of a)top=Math.max(top,v);
+ if(top<EPS)return out;
+ for(let n=0;n<series.length;n++){const a=series[n];let mx=0;for(let v of a)mx=Math.max(mx,v);if(mx<top*.045)continue;
+  const on=Math.max(mx*.19,top*.035),off=on*.55;let begin=-1,peak=0,last=0;
+  function close(t){if(begin<0)return;const x=Math.max(start,(begin-.5)*dt),y=Math.min(stop,(t-.5)*dt);if(y-x>=Math.max(.085,dt*1.35))out.push({midi:n+24,t:x,d:y-x,velocity:clamp(Math.round(40+50*Math.sqrt(peak/top)),25,100)});begin=-1;peak=0;}
+  for(let t=0;t<=a.length;t++){const v=t<a.length?a[t]:0;
+   if(t*dt<start-dt||t*dt>stop+dt){if(begin>=0)close(t);continue;}
+   if(begin<0&&v>=on){begin=t;peak=v;last=v;}
+   else if(begin>=0){if(v<off||t===a.length){close(t);}else if(t-begin>=3&&last<peak*.35&&v>last*2.2&&v>=on){close(t);begin=t;peak=v;}else peak=Math.max(peak,v);}
+   last=v;
+  }
+ }
+ return out.sort((a,b)=>a.t-b.t||a.midi-b.midi);
+}
+function transcribe(){
+ if(!state)throw Error('Layer analysis is not ready.');
+ const {W,H,T,hop,groups,x}=state,dt=hop/SR,duration=x.length/SR;
+ const fp=Array.from({length:K},(_,k)=>fingerprint(W,H,T,k,hop)),templates=Array.from({length:K},(_,k)=>templateNotes(W,k));
+ const tracks=[];
+ for(const g of groups){
+  const series=Array.from({length:73},()=>new Float32Array(T)),noise=new Float32Array(T);
+  for(const k of g.members){const p=templates[k];if(p.tonal<.13||!p.notes.length){for(let t=0;t<T;t++)noise[t]+=fp[k].a[t];continue;}
+   for(const n of p.notes)for(let t=0;t<T;t++)series[n.midi-24][t]+=n.weight*H[k*T+t];
+  }
+  const events=noteEvents(series,dt,0,duration),palette=inferPalette(g,fp,templates);
+  let max=0;for(let v of noise)max=Math.max(max,v);
+  // No invented pitches for diffuse spectral factors: only distinct transients.
+  const hits=[];let last=-Infinity;
+  if(max>EPS){for(let t=1;t<T;t++){const rise=(noise[t]-noise[t-1])/max;if(rise>.20&&noise[t]>=max*.18&&t*dt-last>=.12){hits.push({midi:42,t:t*dt,d:.085,velocity:clamp(Math.round(45+42*Math.sqrt(noise[t]/max)),30,90),noise:true});last=t*dt;}}}
+  tracks.push({id:g.id,events:[...events,...hits].sort((a,b)=>a.t-b.t),palette,templates:g.members.map(k=>({factor:k,...templates[k]})),pitchEvents:events.length,noiseEvents:hits.length});
+ }
+ return {duration,dt,tracks,method:'factor-template harmonic peaks + activation events'};
+}
+
 onmessage=e=>{
  const m=e.data;
  try{
   if(m.kind==='analyze'){state=null;discover(m.samples);}
   else if(m.kind==='preview'){const samples=render(m.id,m.start,m.duration,m.other);postMessage({kind:'preview',request:m.request,id:m.id,start:m.start,other:m.other,samples},[samples.buffer]);}
+  else if(m.kind==='notes'){postMessage({kind:'notes',request:m.request,...transcribe()});}
   else if(m.kind==='compare'){const c=comparePassages(m.a,m.b,m.duration);postMessage({kind:'compare',request:m.request,...c},c.clips.map(q=>q.buffer));}
   else if(m.kind==='labels'){
    if(!state)throw Error('Layer analysis is not ready.');
