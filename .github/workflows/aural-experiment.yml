@@ -1,4 +1,4 @@
-name: Blind synthesis recipe research
+name: Musical instruction recovery audit
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -15,15 +15,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dd51097842adaf5743d42bbab3b6c419cc516194
+          ref: 018073e684ba7ae6a7cadc7b596cb03e95d7eb8b
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.10'
       - name: Prepare samples and dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libfluidsynth3 fluid-soundfont-gm ffmpeg
-          python -m pip install -q 'numpy<2' scipy pyfluidsynth
+          python -m pip install -q 'numpy<2' scipy pyfluidsynth 'basic-pitch==0.4.0' 'librosa>=0.10,<0.12'
           cat > prepare.py <<'PY'
           import numpy as np, json, fluidsynth, pathlib, subprocess
           sr=16000
@@ -48,6 +48,43 @@ jobs:
              level=.07 if condition=='balanced' or j!=1 else .018
              y=y*level/(np.sqrt(np.mean(y*y))+1e-12);stems.append(y.astype('float32'));truth.append(dict(program=p,events=events))
             x=np.sum(stems,axis=0);x.astype('float32').tofile(name+'.f32');np.save(name+'-stems.npy',np.array(stems));cases.append(dict(name=name,truth=truth,kind='known',duration=D))
+          # Additional polyphonic arrangements: independent sustained bass, chords, syncopated melody and optional sampled drums.
+          for variant in range(6):
+           D=12;name=f'poly-{variant}';stems=[];truth=[];drums=[]
+           beat=[.5,.42,.60][variant%3]
+           for j,p in enumerate([[33,0,73],[38,16,81],[33,24,14]][variant%3]):
+            y=np.zeros(sr*D);events=[]
+            for k in range(16):
+             t=.15+k*beat;root=[48,45,43,48][(k//4)%4]
+             if j==0: notes=[root-12];d=beat*.75
+             elif j==1:
+              if k%2:continue
+              notes=[root,root+3,root+7];d=beat*1.65
+             else:notes=[root+12+[0,3,7,10,7,3,5,2][k%8]];t+=beat*.42;d=beat*.38
+             fs.all_sounds_off(0);fs.program_select(0,sf,0,p)
+             for n in notes:fs.noteon(0,n,78+(k%3)*7)
+             a=fs.get_samples(round(d*sr)).reshape(-1,2).mean(1)/32768
+             for n in notes:fs.noteoff(0,n)
+             b=fs.get_samples(round(.15*sr)).reshape(-1,2).mean(1)/32768
+             a=np.r_[a,b];at=round(t*sr);l=min(len(a),len(y)-at);y[at:at+l]+=a[:l]
+             events.extend(dict(t=t,d=d,midi=n) for n in notes)
+            level=.065 if variant<3 or j!=2 else .025
+            y=y*level/(np.sqrt(np.mean(y*y))+1e-12);stems.append(y.astype('float32'));truth.append(dict(program=p,events=events))
+           dry=np.sum(stems,axis=0);y=np.zeros_like(dry)
+           if variant!=0:
+            fs.program_select(9,sf,128,0)
+            for k in range(32):
+             t=.15+k*beat/2
+             notes=[42] if k%2 else [42,36 if k%8 in (0,4) else 38]
+             if k%8==7:notes=[46]
+             for n in notes:
+              fs.all_sounds_off(9);fs.noteon(9,n,85 if n!=42 else 62)
+              a=fs.get_samples(round(.13*sr)).reshape(-1,2).mean(1)/32768
+              fs.noteoff(9,n);at=round(t*sr);l=min(len(a),len(y)-at);y[at:at+l]+=a[:l]
+              drums.append(dict(t=t,midi=n))
+            y=y*(.045 if variant<3 else .020)/(np.sqrt(np.mean(y*y))+1e-12)
+           x=dry+y;x.astype('float32').tofile(name+'.f32');np.save(name+'-stems.npy',np.array(stems));np.save(name+'-drums.npy',y)
+           cases.append(dict(name=name,truth=truth,drums=drums,kind='known',duration=D,beat=beat))
           for p in pathlib.Path('Database').glob('*.mp3'):
            name='real-'+p.stem
            # Fixed first 32 seconds; no selection using results.
@@ -75,182 +112,79 @@ jobs:
           
           JS
           node engine.cjs
-      - name: Audit learned recipes and held-out notes
+      - name: Compare Basic Pitch with factor notes and corroboration
         run: |
-          cat > audit.py <<'PY'
-          import numpy as np,json,scipy.signal as sig,time
+          cat > notes.py <<'PY'
+          import numpy as np, json, time, os, scipy.signal as sig, scipy.io.wavfile as wav
+          from scipy.optimize import linear_sum_assignment
+          from basic_pitch.inference import predict, Model
+          from basic_pitch import ICASSP_2022_MODEL_PATH
+          from collections import defaultdict
           sr=16000;E=1e-12
-          cases=json.load(open('cases.json'));palette=json.load(open('MIDI_Pallete/palette.json'))['patches']
-          def cut(y,e):
-           a=max(0,round(e['t']*sr));b=min(len(y),a+round(min(.65,e['d'])*sr));return y[a:b]
-          def freq(n):return 440*2**((n-69)/12)
-          def profile(y,n):
-           if len(y)<sr*.15 or np.mean(y*y)<1e-12:return None
-           L=min(len(y),int(.35*sr));p=abs(np.fft.rfft(y[:L]*np.hanning(L),16384));f=np.fft.rfftfreq(16384,1/sr);root=freq(n);ids=sig.find_peaks(p,distance=5)[0];ids=sorted([i for i in ids if 28<f[i]<7400 and p[i]>.07*p.max()],key=lambda i:-p[i])[:20]
-           h=np.array([p[abs(f-root*k)<max(5,root*k*.015)].max(initial=0) for k in range(1,13)]);h/=np.linalg.norm(h)+E
-           mask=np.zeros(len(f),bool)
-           for k in range(1,13):mask|=abs(f-root*k)<max(6,root*k*.02)
-           residual=float(np.sum(p[~mask]**2)/(np.sum(p*p)+E))
-           # Energy contour in twelve relative held-note bins; not a recovered ADSR.
-           env=np.array([np.sqrt(np.mean(z*z)) for z in np.array_split(y,12)]);env/=np.max(env)+E
-           peaks=[(float(f[i]/root),float(p[i]/(p.max()+E))) for i in ids]
-           return h,env,residual,peaks
-          def fit(samples):
-           if not samples:return None
-           H=np.median([p[0] for p in samples],axis=0);env=np.median([p[1] for p in samples],axis=0);res=float(np.median([p[2] for p in samples]));clusters=[]
-           for i,p in enumerate(samples):
-            for r,a in p[3]:
-             options=[c for c in clusters if i not in c['i'] and abs(r-c['r'])<max(.025,.018*r)]
-             if options:
-              c=min(options,key=lambda c:abs(r-c['r']));c['v'].append((r,a));c['i'].add(i);c['r']=np.median([x[0] for x in c['v']])
-             else:clusters.append(dict(r=r,i={i},v=[(r,a)]))
-           parts=[(float(c['r']),float(np.median([a for r,a in c['v']])*len(c['i'])/len(samples))) for c in clusters if len(c['i'])>=max(2,int(np.ceil(len(samples)*.5)))]
-           harmonics=[(k+1,float(a)) for k,a in enumerate(H)]
-           best=max([p for p in palette if p['kind']!='noise'],key=lambda p:np.dot(H,np.pad(np.abs(p['harmonics'])[:12],(0,max(0,12-len(p['harmonics'])))))/(np.linalg.norm(p['harmonics'])+E))
-           return dict(h=harmonics,parts=parts,env=env,res=res,patch=best)
-          def render(m,n,L,mode):
-           t=np.arange(L)/sr;f=freq(n);p=m['patch'];ratios=m['h'] if mode=='harmonic' else m['parts'] if mode=='conditional' and m['res']>.25 and m['parts'] else m['h'] if mode=='conditional' else p.get('partials',list(enumerate(p['harmonics'],1)))
-           env=np.interp(np.linspace(0,1,L),np.linspace(0,1,12),m['env']) if mode!='preset' else np.where(t<p['attack'],t/max(.002,p['attack']),p['sustain']+(1-p['sustain'])*np.exp(-3*np.maximum(0,t-p['attack'])/p['decay']))
-           return sum(a*np.sin(2*np.pi*r*f*t) for r,a in ratios if r*f<7400)*env
-          def distance(x,y):
-           if not isinstance(x,np.ndarray) or len(x)!=len(y):return [1.,1.]
-           _,_,X=sig.stft(x,sr,nperseg=1024,noverlap=864);_,_,Y=sig.stft(y,sr,nperseg=1024,noverlap=864)
-           a=abs(X)**2;b=abs(Y)**2;bins=np.searchsorted(np.geomspace(35,8000,97),np.fft.rfftfreq(1024,1/sr))-1
-           a=np.array([a[bins==k].sum(0) for k in range(96)]);b=np.array([b[bins==k].sum(0) for k in range(96)]);p=a.sum(0);q=b.sum(0)
-           return [float((q/(q.sum()+E)*.5*abs(a/(p+E)-b/(q+E)).sum(0)).sum()),float(.5*abs(p/(p.sum()+E)-q/(q.sum()+E)).sum())]
-          def mono_events(tr):
-           events=[e for e in tr['events'] if not e.get('noise') and e['d']>=.20]
-           return [e for e in events if all(e is v or min(e['t']+e['d'],v['t']+v['d'])-max(e['t'],v['t'])<.12 for v in events)]
+          cases=json.load(open('cases.json'));model=Model(ICASSP_2022_MODEL_PATH)
+          def bp(x):
+           x=np.asarray(x,dtype=np.float32);x=x/max(1.,float(abs(x).max()))
+           wav.write('bp-input.wav',sr,x)
+           t=time.perf_counter();_,_,events=predict('bp-input.wav',model)
+           return [dict(t=float(a),d=float(b-a),midi=int(n),velocity=int(127*v)) for a,b,n,v,_ in events],time.perf_counter()-t
+          def pitched(t):return [e for e in t['events'] if not e.get('noise')]
+          def merge(es):
+           out=[]
+           for e in sorted(es,key=lambda e:(e['midi'],e['t'])):
+            if out and e['midi']==out[-1]['midi'] and abs(e['t']-out[-1]['t'])<=.075:
+             if e['d']>out[-1]['d']:out[-1]=e
+            else:out.append(e)
+           return out
+          def matches(a,b,tol=.075):
+           if not a or not b:return []
+           cost=np.full((len(a),len(b)),100.)
+           for i,x in enumerate(a):
+            for j,y in enumerate(b):
+             dt=abs(x['t']-y['t'])
+             if x['midi']==y['midi'] and dt<=tol:cost[i,j]=dt
+           ii,jj=linear_sum_assignment(cost)
+           return [(int(i),int(j)) for i,j in zip(ii,jj) if cost[i,j]<1]
+          def stats(truth,est):
+           m=matches(truth,est);hit=len(m)
+           octaves=sum(any(abs(x['midi']-y['midi'])==12 and abs(x['t']-y['t'])<=.075 for x in truth) for j,y in enumerate(est) if j not in {b for a,b in m})
+           return dict(tp=hit,truth=len(truth),est=len(est),oct=octaves,onset=sum(abs(truth[i]['t']-est[j]['t']) for i,j in m),offset=sum(abs(truth[i]['t']+truth[i]['d']-est[j]['t']-est[j]['d']) for i,j in m))
           def score(y,z):
-           dot=np.dot(y,z);p=dot*dot/(np.dot(z,z)+E);return 10*np.log10((p+E)/(max(E,np.dot(y,y)-p)))
-          rows=[];coverage=[];real=[];start= time.perf_counter()
+           a=np.dot(y,z)**2/(np.dot(z,z)+E);return 10*np.log10((a+E)/(max(E,np.dot(y,y)-a)))
+          def agree(e,es):
+           return any(e['midi']==q['midi'] and (abs(e['t']-q['t'])<=.12 or min(e['t']+e['d'],q['t']+q['d'])-max(e['t'],q['t'])>=.10) for q in es)
+          rows=[];real=[];timings=[]
           for c in cases:
-           name=c['name'];model=json.load(open(name+'-model.json'));tracks=[t for t in model['tracks'] if t['id']!=-1];ys=[np.fromfile(name+'-layer'+str(t['id'])+'.f32',dtype='float32').astype(float) for t in tracks];obs=[mono_events(t) for t in tracks]
-           if c['kind']=='known':
-            stems=np.load(name+'-stems.npy').astype(float)
-            for j,truth in enumerate(c['truth']):
-             k=int(np.argmax([score(y,stems[j]) for y in ys]));y=ys[k];target=stems[j];events=truth['events'];r=[]
-             for n in sorted(set(e['midi'] for e in events)):
-              # Same pitch excluded from all training. Exclude overlapping time with test notes too.
-              te=[e for e in events if e['midi']==n];cal=[e for e in events if e['midi']!=n];blind=[e for e in obs[k] if e['midi']!=n and all(min(e['t']+e['d'],v['t']+v['d'])-max(e['t'],v['t'])<=0 for v in te)]
-              # Oracle timing ablation isolates upstream note errors, not deployable selection.
-              data={'clean-oracle':[(target,e) for e in cal],'extracted-oracle':[(y,e) for e in cal],'blind':[(y,e) for e in blind]}
-              profiles={m:[p for a,e in v if (p:=profile(cut(a,e),e['midi'])) is not None] for m,v in data.items()}
-              if len(profiles['blind'])<2 or len(set(e['midi'] for e in blind))<2:continue
-              fits={m:fit(p) for m,p in profiles.items()}
-              if any(v is None for v in fits.values()):continue
-              for e in te:
-               z=cut(target,e)
-               for m,f in fits.items():
-                for mode in ['preset','harmonic','conditional']:
-                 err=distance(render(f,n,len(z),mode),z);rows.append(dict(case=name,program=truth['program'],pitch=n,fit=m,mode=mode,spec=err[0],env=err[1],res=f['res']))
-               r.append(n)
-             coverage.append(dict(case=name,program=truth['program'],layer=tracks[k]['id'],sdr=round(score(y,target),2),eligible=len(obs[k]),tested=len(r),total=len(events)))
-           else:
-            for k,t in enumerate(tracks):
-             events=obs[k];pitches=sorted(set(e['midi'] for e in events));tested=0;errors=[]
-             for n in pitches:
-              cal=[e for e in events if e['midi']!=n];te=[e for e in events if e['midi']==n]
-              if len(set(e['midi'] for e in cal))<2:continue
-              fits=fit([p for e in cal if (p:=profile(cut(ys[k],e),e['midi'])) is not None])
-              if fits is None:continue
-              for e in te:
-               y=cut(ys[k],e)
-               if len(y)<sr*.15:continue
-               tested+=1;errors.append([distance(render(fits,n,len(y),m),y)[0] for m in ['preset','harmonic','conditional']])
-             real.append(dict(case=name,layer=t['id'],events=t['pitchEvents'],monophonic=len(events),pitches=len(pitches),heldout=tested,errors=np.round(np.mean(errors,axis=0),3).tolist() if errors else None))
-          print('COVERAGE',json.dumps(coverage),flush=True)
-          for f in ['clean-oracle','extracted-oracle','blind']:
-           for m in ['preset','harmonic','conditional']:
-            z=[r for r in rows if r['fit']==f and r['mode']==m];print('RESULT',f,m,len(z),np.round(np.mean([[r['spec'],r['env']] for r in z],axis=0),3).tolist() if z else [],flush=True)
-          print('REAL',json.dumps(real),flush=True)
-          for c in [0,1,2]:
-           z=[r for r in rows if r['case'].startswith(f'known-{c}-') and r['fit']=='blind'];print('BY_CASE',c,[(m,len([r for r in z if r['mode']==m]),round(float(np.mean([r['spec'] for r in z if r['mode']==m])),3) if z else None) for m in ['preset','harmonic','conditional']],flush=True)
-          print('AUDIT_SECONDS',round(time.perf_counter()-start,2),flush=True)
-          
-          # Reuse original decomposition templates instead of inferring waveform note boundaries.
-          def factor_profile(v,gate):
-           p=np.array(v['w']);f=np.arange(len(p))*sr/2048;notes=sorted(v['notes']['notes'],key=lambda n:-n['weight'])
-           if not notes:return None
-           n=notes[0]['midi'];root=notes[0]['hz']
-           if len(notes)>1 and notes[0]['weight']<gate*notes[1]['weight']:return None
-           ids=sig.find_peaks(p)[0];ids=sorted([i for i in ids if p[i]>.07*p.max() and 28<f[i]<7400],key=lambda i:-p[i])[:20]
-           peaks=[]
-           for i in ids:
-            l,c,r=np.log(np.maximum(p[i-1:i+2],1e-20));den=l-2*c+r;off=np.clip(.5*(l-r)/den,-.5,.5) if den<0 else 0
-            peaks.append(((i+off)*sr/2048/root,float(p[i]/(p.max()+E))))
-           h=np.array([max([a for r,a in peaks if abs(r-k)<max(.045,.018*k)],default=0) for k in range(1,13)]);h/=np.linalg.norm(h)+E
-           mask=np.zeros(len(f),bool)
-           for k in range(1,13):mask|=abs(f-root*k)<max(16,root*k*.02)
-           res=float(np.sum(p[~mask]**2)/(np.sum(p*p)+E))
-           return n,(h,np.ones(12),res,peaks)
-          def render_factor(m,n,L,mode):
-           t=np.arange(L)/sr;p=m['patch'];f=freq(n)
-           env=np.where(t<p['attack'],t/max(.002,p['attack']),p['sustain']+(1-p['sustain'])*np.exp(-3*np.maximum(0,t-p['attack'])/p['decay']))
-           ratios=p.get('partials',list(enumerate(p['harmonics'],1))) if mode=='preset' else m['parts'] if mode=='conditional' and m['res']>.25 and m['parts'] else m['h']
-           return sum(a*np.sin(2*np.pi*r*f*t) for r,a in ratios if r*f<7400)*env
-          for gate in [1.0,1.8,3.0]:
-           facrows=[];realrows=[];count=0;total=0
-           for c in cases:
-            name=c['name'];model=json.load(open(name+'-model.json'));tracks=[t for t in model['tracks'] if t['id']!=-1]
-            groups={t['id']:[p for v in model['factors'] if v['group']==t['id'] and (p:=factor_profile(v,gate)) is not None] for t in tracks}
-            if c['kind']=='known':
-             stems=np.load(name+'-stems.npy').astype(float);ys=[np.fromfile(name+'-layer'+str(t['id'])+'.f32',dtype='float32').astype(float) for t in tracks]
-             for j,truth in enumerate(c['truth']):
-              k=int(np.argmax([score(y,stems[j]) for y in ys]));data=groups[tracks[k]['id']]
-              for e in truth['events']:
-               n=e['midi'];total+=1;cal=[p for p in data if p[0]!=n]
-               if not cal:continue
-               m=fit([p for _,p in cal]);z=cut(stems[j],e);count+=1
-               errs=[distance(render_factor(m,n,len(z),mode),z)[0] for mode in ['preset','harmonic','conditional']]
-               facrows.append(dict(case=name,program=truth['program'],n=n,cal=len(cal),distinct=len(set(p[0] for p in cal)),errs=errs))
-            else:
-             for t in tracks:
-              data=groups[t['id']];errs=[]
-              for n,p in data:
-               cal=[q for q in data if q[0]!=n]
-               if not cal:continue
-               m=fit([p for _,p in cal]);h=p[0];h0=np.array([a for _,a in m['h']]);p0=np.pad(np.abs(m['patch']['harmonics'])[:12],(0,max(0,12-len(m['patch']['harmonics']))))
-               errs.append([1-float(np.dot(h,x)/(np.linalg.norm(h)*np.linalg.norm(x)+E)) for x in [p0,h0]])
-              realrows.append(dict(case=name,layer=t['id'],factors=len(data),pitches=len(set(n for n,p in data)),heldout=len(errs),harmonic_shape_error=np.round(np.mean(errs,axis=0),3).tolist() if errs else None))
-           print('FACTOR_GATE',gate,'covered',count,'total',total,'errors',np.round(np.mean([x['errs'] for x in facrows],axis=0),3).tolist(),flush=True)
-           for cond in ['balanced','quiet-overlap']:
-            z=[x for x in facrows if x['case'].endswith(cond)];print('FACTOR_CONDITION',gate,cond,len(z),np.round(np.mean([x['errs'] for x in z],axis=0),3).tolist(),flush=True)
-           print('FACTOR_REAL',gate,json.dumps(realrows),flush=True)
-          
-          # Real mask outputs, note timing oracle to isolate exemplar selection.
-          def spectral_overlap(x,y):
-           if len(x)<32:return 0.
-           a=abs(np.fft.rfft(x*np.hanning(len(x))))**2;b=abs(np.fft.rfft(y*np.hanning(len(y))))**2
-           return float(np.dot(a,b)/(np.linalg.norm(a)*np.linalg.norm(b)+E))
-          results=[]
-          for c in cases:
-           if c['kind']!='known':continue
-           name=c['name'];model=json.load(open(name+'-model.json'));tracks=[t for t in model['tracks'] if t['id']!=-1];ys=[np.fromfile(name+'-layer'+str(t['id'])+'.f32',dtype='float32').astype(float) for t in tracks];stems=np.load(name+'-stems.npy').astype(float);mix=stems.sum(0)
-           for j,truth in enumerate(c['truth']):
-            k=int(np.argmax([score(y,stems[j]) for y in ys]));y=ys[k];other=mix-y;target=stems[j]
-            for n in sorted(set(e['midi'] for e in truth['events'])):
-             train=[e for e in truth['events'] if e['midi']!=n];test=[e for e in truth['events'] if e['midi']==n]
-             blocks=[]
-             for pitch in sorted(set(e['midi'] for e in train)):
-              block=[]
-              for e in train:
-               if e['midi']!=pitch:continue
-               a=cut(y,e);b=cut(other,e);z=cut(target,e);p=profile(a,pitch)
-               if p is None:continue
-               block.append(dict(p=p,ratio=float(np.linalg.norm(b)/(np.linalg.norm(a)+E)),overlap=spectral_overlap(a,b),oracle=-score(a,z)))
-              if block:blocks.append(block)
-             if len(blocks)<2:continue
-             for key in ['all','ratio','overlap','oracle']:
-              chosen=[q['p'] for b in blocks for q in b] if key=='all' else [min(b,key=lambda q:q[key])['p'] for b in blocks]
-              m=fit(chosen)
-              for e in test:
-               z=cut(target,e);err=distance(render(m,n,len(z),'conditional'),z);base=distance(render(m,n,len(z),'preset'),z)
-               results.append(dict(case=name,program=truth['program'],key=key,spec=err[0],env=err[1],base=base[0]))
-          for cond in ['balanced','quiet-overlap','all']:
-           for key in ['all','ratio','overlap','oracle']:
-            z=[r for r in results if r['key']==key and (cond=='all' or r['case'].endswith(cond))]
-            print('MASK_EXPOSURE',cond,key,len(z),np.round(np.mean([[r['spec'],r['env'],r['base']] for r in z],axis=0),3).tolist(),flush=True)
+           name=c['name'];x=np.fromfile(name+'.f32',dtype='float32');d=json.load(open(name+'-model.json'));ts=[t for t in d['tracks'] if t['id']!=-1];ys=[np.fromfile(name+'-layer'+str(t['id'])+'.f32',dtype='float32') for t in ts]
+           mix,tm=bp(x);layers=[];secs=0
+           for y in ys:
+            q,t=bp(y);layers.append(q);secs+=t
+           factors=[pitched(t) for t in ts];allf=merge(sum(factors,[]));allb=merge(sum(layers,[]))
+           # Corroboration alters only admission, no oracle labels.
+           both=[e for e in allb if agree(e,mix)]
+           agreef=[e for e in allb if agree(e,allf)]
+           # Retain mixture notes and admit layer-only notes only if factor supported.
+           fused=merge(mix+[e for e in allb if agree(e,allf)])
+           result=dict(mix=mix,factors=allf,layers=allb,layer_mix_agreement=both,layer_factor_agreement=agreef,fused=fused)
+           timings.append(dict(name=name,mix=round(tm,3),layers=round(secs,3),groups=len(ys)))
+           json.dump(dict(mix=mix,layers=layers,factors=factors),open(name+'-notes.json','w'))
+           if c['kind']=='real':
+            real.append(dict(name=name,counts={k:len(v) for k,v in result.items()}));continue
+           truth=merge(sum([t['events'] for t in c['truth']],[]))
+           for k,v in result.items():rows.append(dict(case=name,mode=k,**stats(truth,v)))
+           stems=np.load(name+'-stems.npy').astype(float)
+           for j,tr in enumerate(c['truth']):
+            k=int(np.argmax([score(y.astype(float),stems[j]) for y in ys]))
+            clean,t=bp(stems[j]);rows.append(dict(case=name,mode='source_oracle_bp',**stats(tr['events'],clean)))
+            for mode,v in [('source_factors',factors[k]),('source_layer_bp',layers[k]),('source_layer_bp_mix_agreement',[e for e in layers[k] if agree(e,mix)])]:
+             rows.append(dict(case=name,mode=mode,**stats(tr['events'],v)))
+          def summary(rows):
+           o={}
+           for mode in sorted(set(r['mode'] for r in rows)):
+            z=[r for r in rows if r['mode']==mode];a={k:sum(r[k] for r in z) for k in ['tp','truth','est','oct','onset','offset']}
+            o[mode]=dict(tp=a['tp'],truth=a['truth'],est=a['est'],f1=round(2*a['tp']/max(1,a['truth']+a['est']),3),precision=round(a['tp']/max(1,a['est']),3),recall=round(a['tp']/max(1,a['truth']),3),oct=a['oct'],onset_ms=round(1000*a['onset']/max(1,a['tp']),1),offset_ms=round(1000*a['offset']/max(1,a['tp']),1))
+           return o
+          for key,z in [('all',rows),('simple',[r for r in rows if r['case'].startswith('known-')]),('poly',[r for r in rows if r['case'].startswith('poly-')])]:print('TRANSCRIPTION',key,json.dumps(summary(z)),flush=True)
+          print('REAL_NOTES',json.dumps(real),flush=True);print('INFERENCE_TIMES',json.dumps(timings),flush=True)
           
           PY
-          python -u audit.py
+          python -u notes.py
