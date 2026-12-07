@@ -1,4 +1,4 @@
-name: Multi-partial evidence and Christmas Day raw-factor audit
+name: Blind in-recording prototype acquisition
 on:
   push:
     branches: ['experiment/aural-decomposition']
@@ -20,7 +20,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libfluidsynth3 fluid-soundfont-gm
           python -m pip install -q numpy scipy pyfluidsynth imageio-ffmpeg
-      - name: Compare known independent notes against dependent partials
+      - name: Evaluate blind onset clusters against clean and oracle-selected prototypes
         run: |
           python - <<'PY'
           import numpy as np, scipy.signal as sig, subprocess,json,pathlib,fluidsynth,imageio_ffmpeg
@@ -103,115 +103,143 @@ jobs:
            band=band[keep]
            comb=float(np.linalg.norm(residual[band])/max(np.linalg.norm(Z[band]),eps))
            return [excess(support),excess(unique),improvement,comb]
-          rows=[]
+          # Internal calibration phrases with unknown patch, onset and note labels at inference.
+          # Target pitches are supplied as candidates; separate reference templates are oracle controls.
+          from scipy.ndimage import maximum_filter1d
+          rng=np.random.default_rng(118)
+          def calibration(p,n,upper,regime):
+           dur=9.; y=np.zeros(round(dur*sr)); events=[]
+           def add(program,note,t,v,length,level):
+            w=render(program,note,v,length); i=round(t*sr);j=min(len(y),i+len(w))
+            y[i:j]+=w[:j-i]*level
+            events.append((float(t),int(note),int(program)))
+           sequence=[n,upper,n+5,upper,n,n+7,upper,n,n-5,upper,n,upper]
+           # Separate rendering velocities from the evaluation targets; no repeated evaluation waveform.
+           for i,note in enumerate(sequence):
+            t=.25+i*.70+float(rng.uniform(-.035,.035))
+            if regime=='sparse':
+             length=.23; other=False
+            elif regime=='overlap':
+             length=.50;other=i%3==0
+            else:
+             length=.68;other=True
+            add(p,note,t,int(rng.integers(55,82)),length,1.)
+            if other:
+             # A different patch supplies simultaneous or staggered interfering attacks.
+             add(24 if p!=24 else 0,n+int(rng.choice([-12,0,7,12])),t+(.10 if i%2 else 0),int(rng.integers(60,80)),.38,.75 if regime=='dense' else .45)
+           if regime!='sparse':
+            dry=y.copy()
+            for delay,g in [(.11,.25),(.23,.14)]:
+             k=round(delay*sr);y[k:]+=g*dry[:-k]
+           f,t,z=spec(y)
+           flux=np.r_[0,np.maximum(np.diff(np.log1p(800*z),axis=1),0).sum(0)]
+           peaks,_=sig.find_peaks(flux,prominence=2*np.median(flux),distance=12)
+           # Raw candidate fingerprints: post-onset magnitude less a preceding background estimate.
+           def profile(t0):
+            a=z[:,(t>=t0+.025)&(t<=t0+.18)]
+            b=z[:,(t>=t0-.19)&(t<=t0-.055)]
+            if a.shape[1]<3:return None
+            a=np.sqrt(np.mean(a*a,axis=1))
+            if b.shape[1]:a=np.maximum(a-np.sqrt(np.mean(b*b,axis=1)),0)
+            return a/max(np.linalg.norm(a),eps)
+           profiles=[(float(t[i]),profile(t[i])) for i in peaks]
+           profiles=[(t0,a) for t0,a in profiles if a is not None and np.linalg.norm(a)>.5]
+           # Candidate pitch compatibility using harmonic comb and a frequency-normalized self-similarity.
+           # Unknown pitch labels; select clusters from onset spectra, never use generated events in blind selection.
+           def comb(a,note):
+            h=freq(note); region=(f>=40)&(f<=6500); m=np.zeros(len(f),bool)
+            for k in range(1,13):m|=abs(f-h*k)<=max(6,.012*h*k)
+            return float(np.linalg.norm(a[m&region])**2/max(np.linalg.norm(a[region])**2,eps))
+           def norm(a):return a/max(np.linalg.norm(a),eps)
+           # Cluster near-duplicate spectra without source labels.
+           clusters=[]
+           for t0,a in profiles:
+            scores=[np.dot(a,c['mean']) for c in clusters]
+            if scores and max(scores)>.88:
+             c=clusters[int(np.argmax(scores))];c['members'].append(a);c['times'].append(t0);c['mean']=norm(np.median(c['members'],axis=0))
+            else:clusters.append({'mean':a,'members':[a],'times':[t0]})
+           if len(clusters)<2:return None
+           def scale(a,ratio):return norm(np.interp(f/ratio,f,a,left=0,right=0))
+           ratio=freq(upper)/freq(n)
+           def pairscore(c,d):
+            q,u=c['mean'],d['mean']; relation=float(np.dot(scale(q,ratio),u))
+            # Penalize octave aliases by demanding pitch specificity against the other candidate.
+            pitch=comb(q,n)+comb(u,upper)
+            support=min(len(c['members']),3)+min(len(d['members']),3)
+            return pitch+.75*relation+.045*support
+           pairs=[(pairscore(c,d),i,j) for i,c in enumerate(clusters) for j,d in enumerate(clusters) if i!=j]
+           _,i,j=max(pairs)
+           c,d=clusters[i],clusters[j]
+           # Oracle selection of onset profiles, NOT clean templates; localizes acquisition vs assignment failure.
+           # Use only in separate baseline.
+           def oracle(note):
+            good=[a for t0,a in profiles if any(k==note and pr==p and abs(t0-te)<.09 for te,k,pr in events)]
+            return norm(np.median(good,axis=0)) if good else None
+           oq,ou=oracle(n),oracle(upper)
+           # Diagnostic purity of selected clusters: not used for selecting or scoring.
+           def purity(c,note):
+            return sum(any(k==note and pr==p and abs(t0-te)<.09 for te,k,pr in events) for t0 in c['times'])/len(c['times'])
+           return {'blind':(c['mean'],d['mean']),'oracle_onset':(oq,ou),'purity':[purity(c,n),purity(d,upper)],'clusters':len(clusters),'events':len(profiles)}
+          def score_templates(y,Q,U):
+           f,t,z=spec(y);keep=(f>=40)&(f<=6500)
+           Q=Q[keep];U=U[keep];Q=Q/max(np.linalg.norm(Q),eps);U=U/max(np.linalg.norm(U),eps)
+           Z=z[keep][:,(t>.13)&(t<1.4)]
+           exclusive=(Q>Q.max()*.025)&(U<Q*.2)
+           if exclusive.sum()<2:exclusive=Q>Q.max()*.15
+           scale=np.maximum(0,(Q[exclusive]@Z[exclusive])/max(np.dot(Q[exclusive],Q[exclusive]),eps))
+           R=np.maximum(Z-Q[:,None]*scale,0)
+           unique=(U>U.max()*.025)&(Q<U*.25)
+           return float(np.linalg.norm(U[unique]@R[unique])/max(np.linalg.norm(Z)*np.linalg.norm(U[unique]),eps))
+          rows=[]; acquisition=[]
           programs=[0,9,10,11,14,16,19,24]
           for p in programs:
            for n in [55,60,65]:
             for interval in [12,19]:
-             # Reference lower excitation separate render and velocity; no upper note template.
-             template=place(render(p,n,68,.60),.16)
-             upper_template=place(render(p,n+interval,68,.60),.16)
-             for length in [.36,.74]:
-              lower=place(render(p,n,86,length),.16)
-              for wet in [False,True]:
-               def fx(y):
-                if not wet:return y
-                out=y.copy()
-                for delay,g in [(.11,.35),(.23,.19)]:
-                 k=int(delay*sr);out[k:]+=g*y[:-k]
-                return out
-               for lag in [None,0.,.09,.25]:
-                for level in ([0] if lag is None else [-12,-3]):
-                 y=lower.copy()
-                 if lag is not None:
-                  up=place(render(p,n+interval,78,.45),.16+lag)
-                  y+=up*rms(lower)/max(rms(up),eps)*10**(level/20)
-                 y=fx(y)
-                 row={'program':p,'pitch':n,'interval':interval,'length':length,'wet':wet,'lag':lag,'level':level,'label':int(lag is not None),'features':features(y,template,n,n+interval)+multi_features(y,template,upper_template,n,n+interval)}
-                 rows.append(row)
-          # Rank feature discriminability and select thresholds only on other instrument programs.
-          def auc(y,s):
-           a=np.array(s)[np.array(y)==1];b=np.array(s)[np.array(y)==0]
-           return float(np.mean((a[:,None]>b[None,:])+.5*(a[:,None]==b[None,:])))
+             upper=n+interval
+             lowref=place(render(p,n,68,.60),.16);upref=place(render(p,upper,68,.60),.16)
+             f,t,q=spec(lowref);_,_,u=spec(upref)
+             Q=np.sqrt(np.mean(q[:,(t>.19)&(t<.45)]**2,axis=1));U=np.sqrt(np.mean(u[:,(t>.19)&(t<.45)]**2,axis=1))
+             for regime in ['sparse','overlap','dense']:
+              cal=calibration(p,n,upper,regime)
+              acquisition.append({'program':p,'n':n,'interval':interval,'regime':regime,'purity':cal['purity'] if cal else [0,0],'clusters':cal['clusters'] if cal else 0})
+              lower=place(render(p,n,86,.74),.16)
+              for lag in [None,0.,.09,.25]:
+               for level in ([0] if lag is None else [-12,-3]):
+                y=lower.copy()
+                if lag is not None:
+                 up=place(render(p,upper,78,.45),.16+lag)
+                 y+=up*rms(lower)/max(rms(up),eps)*10**(level/20)
+                # Evaluation echo present in all non-sparse conditions, without fitting to the answer.
+                if regime!='sparse':
+                 dry=y.copy()
+                 for delay,g in [(.11,.35),(.23,.19)]:
+                  k=int(delay*sr);y[k:]+=g*dry[:-k]
+                scores={'oracle_clean':score_templates(y,Q,U),'comb':multi_features(y,lowref,upref,n,upper)[-1]}
+                for k in ['blind','oracle_onset']:
+                 a,b=cal[k] if cal else (None,None)
+                 scores[k]=score_templates(y,a,b) if a is not None and b is not None else 0.
+                rows.append({'program':p,'regime':regime,'n':n,'interval':interval,'lag':lag,'label':int(lag is not None),'scores':scores})
           def stat(y,p):
            y=np.array(y);p=np.array(p);tp=int(sum((y==1)&(p==1)));fp=int(sum((y==0)&(p==1)));fn=int(sum((y==1)&(p==0)))
-           return {'tp':tp,'fp':fp,'fn':fn,'f1':round(2*tp/max(2*tp+fp+fn,1),3),'fpr':round(fp/max(sum(y==0),1),3),'recall':round(tp/max(sum(y==1),1),3)}
-          names=['relative_strength','envelope_independence','upper_novelty','template_excess','full_template_excess','unique_template_excess','two_template_gain','harmonic_comb_excess']
-          Y=np.array([r['label'] for r in rows]);X=np.array([r['features'] for r in rows]);P=np.array([r['program'] for r in rows])
-          for j,k in enumerate(names):
-           pred=np.zeros(len(rows),dtype=int)
-           for p in programs:
-            tr=P!=p;te=P==p
-            # Maximize balanced accuracy, not raw accuracy on imbalanced cases.
-            thresholds=np.quantile(X[tr,j],np.linspace(0,1,101))
-            def bal(t):
-             z=X[tr,j]>=t;y=Y[tr];return .5*(np.mean(z[y==1])+np.mean(~z[y==0]))
-            threshold=max(thresholds,key=bal);pred[te]=X[te,j]>=threshold
-           print('FEATURE',k,json.dumps({'auc':round(auc(Y,X[:,j]),3),**stat(Y,pred)}),flush=True)
-           for lag in [0.,.09,.25]:
-            ix=np.array([r['lag']==lag or r['lag'] is None for r in rows]);print('LAG',k,lag,json.dumps(stat(Y[ix],pred[ix])),flush=True)
-           for wet in [False,True]:
-            ix=np.array([r['wet']==wet for r in rows]);print('TAIL',k,wet,json.dumps(stat(Y[ix],pred[ix])),flush=True)
-           for p in programs:
-            ix=P==p;print('PATCH',k,p,json.dumps(stat(Y[ix],pred[ix])),flush=True)
-           for wet in [False,True]:
-            for lag in [0.,.09,.25]:
-             ix=np.array([r['wet']==wet and (r['lag']==lag or r['lag'] is None) for r in rows]);print('CROSS',k,wet,lag,json.dumps(stat(Y[ix],pred[ix])),flush=True)
-          x.tofile('christmas.f32')
-          pathlib.Path('note-ownership.json').write_text(json.dumps(rows,indent=2))
-          PY
-      - name: Run actual production factor engine and inspect raw mixture
-        run: |
-          cat > engine.cjs <<'JS'
-          const fs=require('fs');
-          const code=fs.readFileSync('Engineering/layer-engine.js','utf8');
-          const f=new Function('postMessage','let onmessage;\n'+code+'\nreturn {discover,transcribe,templateNotes,F,K,getState:()=>state};')(()=>{});
-          const buf=fs.readFileSync('christmas.f32');const x=new Float32Array(buf.buffer.slice(buf.byteOffset,buf.byteOffset+buf.byteLength));
-          f.discover(x);const st=f.getState();const model=f.transcribe();
-          const target=[38,42,59,84];
-          const factors=Array.from({length:f.K},(_,k)=>({k,notes:f.templateNotes(st.W,k).notes.map(n=>n.midi).sort((a,b)=>a-b),a:Array.from(st.H.slice(k*st.T,(k+1)*st.T)),w:Array.from({length:f.F},(_,j)=>st.W[j*f.K+k])}));
-          console.log('FACTORS',JSON.stringify(factors.map(({k,notes})=>({k,notes}))));
-          fs.writeFileSync('christmas-factors.json',JSON.stringify({dt:st.hop/16000,tracks:model.tracks,factors}));
-          JS
-          node engine.cjs
-          python - <<'PY'
-          import numpy as np,json
-          from scipy import signal
-          x=np.fromfile('christmas.f32',dtype='float32');sr=16000;d=json.load(open('christmas-factors.json'));dt=d['dt']
-          target={38,42,59,84}
-          fac=sorted(d['factors'],key=lambda k:(-len(set(k['notes'])&target),len(set(k['notes'])^target)))[0]
-          print('TUPLE_MATCH',json.dumps({'factor':fac['k'],'notes':fac['notes'],'exact':set(fac['notes'])==target,'overlap':len(set(fac['notes'])&target)}),flush=True)
-          # If historical tuple absent, inspect best overlap explicitly as a different candidate.
-          notes=sorted(fac['notes']);a=np.array(fac['a']);times=np.arange(len(a))*dt
-          peaks,_=signal.find_peaks(a,prominence=.10*a.max(),distance=max(1,round(.10/dt)))
-          f,t,z=signal.stft(x,fs=sr,nperseg=2048,noverlap=2048-160);p=abs(z)**2
-          band=[]
-          for n in notes:
-           hz=440*2**((n-69)/12);band.append(p[abs(f-hz)<=max(12,hz*.018)].sum(0))
-          band=np.array(band); logs=[]
-          for i in peaks:
-           ti=times[i];ix=(t>=ti-.08)&(t<=ti+.08)
-           if ix.sum()<3:continue
-           pp=p[:,ix]; avg=pp.mean(1); b=band[:,ix]
-           if not len(b):continue
-           # Measure within raw mixture, not factor reconstructions. Peak timing is not true onset timing.
-           peak_times=t[ix][np.argmax(b,axis=1)]
-           vals=10*np.log10(np.maximum(b.mean(1),1e-12)); rel=vals-vals.mean()
-           flat=np.exp(np.mean(np.log(avg[1:]+1e-12)))/max(avg[1:].mean(),1e-12)
-           logs.append({'t':float(ti),'flat':float(flat),'spread_ms':float(1000*np.ptp(peak_times)),'ratios_db':rel.tolist()})
-          for lo,hi in [(0,65),(65,74),(74,104),(104,115),(115,132),(0,132)]:
-           rs=[r for r in logs if lo<=r['t']<hi]
-           if not rs:continue
-           print('RAW_FACTOR',json.dumps({'lo':lo,'hi':hi,'n':len(rs),'flat_median':float(np.median([r['flat'] for r in rs])),'peak_spread_ms':float(np.median([r['spread_ms'] for r in rs])),'relative_band_median_db':np.median([r['ratios_db'] for r in rs],axis=0).tolist(),'relative_band_iqr_db':np.ptp(np.percentile([r['ratios_db'] for r in rs],[25,75],axis=0),axis=0).tolist()}),flush=True)
-          # Actual repeated note tuples in transcribe, not presumed historical match.
-          from collections import Counter
-          for tr in d['tracks']:
-           es=[e for e in tr['events'] if not e.get('noise')]; groups={}
-           for e in es:groups.setdefault(round(e['t'],3),[]).append(e['midi'])
-           c=Counter(tuple(sorted(v)) for v in groups.values())
-           print('TRACK_TUPLES',json.dumps({'id':tr['id'],'top':c.most_common(4)}),flush=True)
+           return {'tp':tp,'fp':fp,'fn':fn,'fpr':round(fp/max(sum(y==0),1),3),'recall':round(tp/max(sum(y==1),1),3)}
+          Y=np.array([r['label'] for r in rows]);P=np.array([r['program'] for r in rows]);R=np.array([r['regime'] for r in rows])
+          for regime in ['sparse','overlap','dense']:
+           ix=R==regime; aa=[a for a in acquisition if a['regime']==regime]
+           print('ACQUISITION',regime,json.dumps({'mean_purity':np.mean([a['purity'] for a in aa],axis=0).tolist(),'both_majority':sum(min(a['purity'])>.5 for a in aa),'n':len(aa),'median_clusters':float(np.median([a['clusters'] for a in aa]))}),flush=True)
+           for key in rows[0]['scores']:
+            X=np.array([r['scores'][key] for r in rows]);pred=np.zeros(len(rows),dtype=int)
+            for p in programs:
+             tr=(P!=p)&ix;te=(P==p)&ix
+             thresholds=np.quantile(X[tr],np.linspace(0,1,101))
+             def bal(t):
+              z=X[tr]>=t;y=Y[tr];return .5*(np.mean(z[y==1])+np.mean(~z[y==0]))
+             threshold=max(thresholds,key=bal);pred[te]=X[te]>=threshold
+            print('RESULT',regime,key,json.dumps(stat(Y[ix],pred[ix])),flush=True)
+            for p in [14,19]:
+             q=ix&(P==p);print('PATCH',regime,key,p,json.dumps(stat(Y[q],pred[q])),flush=True)
+          pathlib.Path('blind-prototypes.json').write_text(json.dumps({'rows':rows,'acquisition':acquisition},indent=2))
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: note-ownership-metrics
-          path: note-ownership.json
+          name: blind-prototype-metrics
+          path: blind-prototypes.json
