@@ -112,22 +112,18 @@ jobs:
           
           JS
           node engine.cjs
-      - name: Compare Basic Pitch with factor notes and corroboration
+      - name: Cached decoder ablations and note attribution
         run: |
-          cat > notes.py <<'PY'
-          import numpy as np, json, time, os, scipy.signal as sig, scipy.io.wavfile as wav
+          cat > refine.py <<'PY'
+          import numpy as np,json,time,scipy.io.wavfile as wav,scipy.signal as sig
           from scipy.optimize import linear_sum_assignment
           from basic_pitch.inference import predict, Model
           from basic_pitch import ICASSP_2022_MODEL_PATH
-          from collections import defaultdict
+          from basic_pitch.note_creation import model_output_to_notes
+          from basic_pitch.constants import AUDIO_SAMPLE_RATE,FFT_HOP
           sr=16000;E=1e-12
           cases=json.load(open('cases.json'));model=Model(ICASSP_2022_MODEL_PATH)
-          def bp(x):
-           x=np.asarray(x,dtype=np.float32);x=x/max(1.,float(abs(x).max()))
-           wav.write('bp-input.wav',sr,x)
-           t=time.perf_counter();_,_,events=predict('bp-input.wav',model)
-           return [dict(t=float(a),d=float(b-a),midi=int(n),velocity=int(127*v)) for a,b,n,v,_ in events],time.perf_counter()-t
-          def pitched(t):return [e for e in t['events'] if not e.get('noise')]
+          def evs(events):return [dict(t=float(a),d=float(b-a),midi=int(n),amp=float(v)) for a,b,n,v,_ in events]
           def merge(es):
            out=[]
            for e in sorted(es,key=lambda e:(e['midi'],e['t'])):
@@ -135,56 +131,67 @@ jobs:
              if e['d']>out[-1]['d']:out[-1]=e
             else:out.append(e)
            return out
-          def matches(a,b,tol=.075):
-           if not a or not b:return []
-           cost=np.full((len(a),len(b)),100.)
-           for i,x in enumerate(a):
-            for j,y in enumerate(b):
-             dt=abs(x['t']-y['t'])
-             if x['midi']==y['midi'] and dt<=tol:cost[i,j]=dt
-           ii,jj=linear_sum_assignment(cost)
-           return [(int(i),int(j)) for i,j in zip(ii,jj) if cost[i,j]<1]
-          def stats(truth,est):
-           m=matches(truth,est);hit=len(m)
-           octaves=sum(any(abs(x['midi']-y['midi'])==12 and abs(x['t']-y['t'])<=.075 for x in truth) for j,y in enumerate(est) if j not in {b for a,b in m})
-           return dict(tp=hit,truth=len(truth),est=len(est),oct=octaves,onset=sum(abs(truth[i]['t']-est[j]['t']) for i,j in m),offset=sum(abs(truth[i]['t']+truth[i]['d']-est[j]['t']-est[j]['d']) for i,j in m))
+          def match(truth,est):
+           if not truth or not est:return []
+           a=np.array([e['t'] for e in truth]);b=np.array([e['t'] for e in est]);dt=abs(a[:,None]-b[None,:]);cost=np.where((np.array([e['midi'] for e in truth])[:,None]==np.array([e['midi'] for e in est])[None,:])&(dt<=.075),dt,100.)
+           ii,jj=linear_sum_assignment(cost);return [(int(i),int(j)) for i,j in zip(ii,jj) if cost[i,j]<1]
+          def f1(z):
+           a=np.sum(z,axis=0);return 2*a[0]/max(1,a[1]+a[2])
           def score(y,z):
-           a=np.dot(y,z)**2/(np.dot(z,z)+E);return 10*np.log10((a+E)/(max(E,np.dot(y,y)-a)))
+           a=np.dot(y,z)**2/(np.dot(z,z)+E);return 10*np.log10((a+E)/max(E,np.dot(y,y)-a))
+          def suppress(es,ratio):
+           return [e for e in es if not any(e['midi']-q['midi'] in (12,19,24) and abs(e['t']-q['t'])<.055 and e['amp']<ratio*q['amp'] and min(e['t']+e['d'],q['t']+q['d'])-max(e['t'],q['t'])>.6*e['d'] for q in es)]
           def agree(e,es):
            return any(e['midi']==q['midi'] and (abs(e['t']-q['t'])<=.12 or min(e['t']+e['d'],q['t']+q['d'])-max(e['t'],q['t'])>=.10) for q in es)
-          rows=[];real=[];timings=[]
+          params=[(.5,.3,128,True)]+[(o,f,d,m) for o in [.4,.6,.75] for f in [.3,.45] for d in [80,160] for m in [True,False]]
+          results={};attrib=[];real=[];times=[]
           for c in cases:
-           name=c['name'];x=np.fromfile(name+'.f32',dtype='float32');d=json.load(open(name+'-model.json'));ts=[t for t in d['tracks'] if t['id']!=-1];ys=[np.fromfile(name+'-layer'+str(t['id'])+'.f32',dtype='float32') for t in ts]
-           mix,tm=bp(x);layers=[];secs=0
-           for y in ys:
-            q,t=bp(y);layers.append(q);secs+=t
-           factors=[pitched(t) for t in ts];allf=merge(sum(factors,[]));allb=merge(sum(layers,[]))
-           # Corroboration alters only admission, no oracle labels.
-           both=[e for e in allb if agree(e,mix)]
-           agreef=[e for e in allb if agree(e,allf)]
-           # Retain mixture notes and admit layer-only notes only if factor supported.
-           fused=merge(mix+[e for e in allb if agree(e,allf)])
-           result=dict(mix=mix,factors=allf,layers=allb,layer_mix_agreement=both,layer_factor_agreement=agreef,fused=fused)
-           timings.append(dict(name=name,mix=round(tm,3),layers=round(secs,3),groups=len(ys)))
-           json.dump(dict(mix=mix,layers=layers,factors=factors),open(name+'-notes.json','w'))
+           name=c['name'];x=np.fromfile(name+'.f32',dtype='float32');wav.write('bp-input.wav',sr,x/max(1.,float(abs(x).max())));t=time.perf_counter();out,_,default=predict('bp-input.wav',model);tm=time.perf_counter()-t
+           base=evs(default);decodes={}
+           for o,f,d,m in params:
+            _,e=model_output_to_notes(out,onset_thresh=o,frame_thresh=f,min_note_len=int(round(d/1000*AUDIO_SAMPLE_RATE/FFT_HOP)),melodia_trick=m)
+            decodes[f'{o}/{f}/{d}/{m}']=evs(e)
+           decodes['default']=base
+           for ratio in [.45,.70,.95]:decodes['octave-'+str(ratio)]=suppress(base,ratio)
+           d=json.load(open(name+'-model.json'));ts=[t for t in d['tracks'] if t['id']!=-1];fs=[t['events'] for t in ts];allf=sum([[e for e in es if not e.get('noise')] for es in fs],[])
+           decodes['mix_factor_agreement']=[e for e in base if agree(e,allf)]
            if c['kind']=='real':
-            real.append(dict(name=name,counts={k:len(v) for k,v in result.items()}));continue
-           truth=merge(sum([t['events'] for t in c['truth']],[]))
-           for k,v in result.items():rows.append(dict(case=name,mode=k,**stats(truth,v)))
-           stems=np.load(name+'-stems.npy').astype(float)
-           for j,tr in enumerate(c['truth']):
-            k=int(np.argmax([score(y.astype(float),stems[j]) for y in ys]))
-            clean,t=bp(stems[j]);rows.append(dict(case=name,mode='source_oracle_bp',**stats(tr['events'],clean)))
-            for mode,v in [('source_factors',factors[k]),('source_layer_bp',layers[k]),('source_layer_bp_mix_agreement',[e for e in layers[k] if agree(e,mix)])]:
-             rows.append(dict(case=name,mode=mode,**stats(tr['events'],v)))
-          def summary(rows):
-           o={}
-           for mode in sorted(set(r['mode'] for r in rows)):
-            z=[r for r in rows if r['mode']==mode];a={k:sum(r[k] for r in z) for k in ['tp','truth','est','oct','onset','offset']}
-            o[mode]=dict(tp=a['tp'],truth=a['truth'],est=a['est'],f1=round(2*a['tp']/max(1,a['truth']+a['est']),3),precision=round(a['tp']/max(1,a['est']),3),recall=round(a['tp']/max(1,a['truth']),3),oct=a['oct'],onset_ms=round(1000*a['onset']/max(1,a['tp']),1),offset_ms=round(1000*a['offset']/max(1,a['tp']),1))
-           return o
-          for key,z in [('all',rows),('simple',[r for r in rows if r['case'].startswith('known-')]),('poly',[r for r in rows if r['case'].startswith('poly-')])]:print('TRANSCRIPTION',key,json.dumps(summary(z)),flush=True)
-          print('REAL_NOTES',json.dumps(real),flush=True);print('INFERENCE_TIMES',json.dumps(timings),flush=True)
+            real.append(dict(name=name,counts={k:len(v) for k,v in decodes.items()}));continue
+           truth=merge(sum([t['events'] for t in c['truth']],[]));results[name]={k:[len(match(truth,v)),len(truth),len(v)] for k,v in decodes.items()}
+           # Source assignment only on correctly recognized global note events. Truth source to group oracle.
+           stems=np.load(name+'-stems.npy').astype(float);ys=[np.fromfile(name+'-layer'+str(t['id'])+'.f32',dtype='float32').astype(float) for t in ts]
+           oracle=[int(np.argmax([score(y,z) for y in ys])) for z in stems]
+           freq,tgrid,z=sig.stft(np.array(ys),sr,nperseg=2048,noverlap=1536,axis=-1);power=abs(z)**2
+           n=0;hits=[0,0,0,0];assignable=0
+           for a,b in match(truth,base):
+            e=base[b];ref=truth[a];source=[j for j,v in enumerate(c['truth']) if any(q['midi']==ref['midi'] and abs(q['t']-ref['t'])<.075 for q in v['events'])]
+            if len(source)!=1:continue
+            expected=oracle[source[0]]
+            # Ambiguous oracle assignments can map multiple physical sources to same group; record coverage.
+            assignable+=1
+            lo=max(0,int((e['t']+.03)*sr/512));hi=max(lo+1,min(power.shape[-1],int((e['t']+min(e['d'],.30))*sr/512)+1));f0=440*2**((e['midi']-69)/12)
+            bins=[np.where(abs(freq-f0*h)<max(10,f0*h*.018))[0] for h in range(1,7) if f0*h<7400]
+            ef=np.array([power[:,v,lo:hi].sum((1,2))/np.sqrt(h+1) for h,v in enumerate(bins) if len(v)])
+            if not len(ef):continue
+            harmonic=ef.sum(0);fund=ef[0];support=np.array([float(agree(e,[q for q in v if not q.get('noise')])) for v in fs])
+            choices=[int(np.argmax(harmonic)),int(np.argmax(fund)),int(np.argmax(harmonic*(.25+.75*support))),int(np.argmax(fund*(.25+.75*support)))]
+            n+=1;hits=[v+int(k==expected) for v,k in zip(hits,choices)]
+           attrib.append(dict(case=name,n=n,hits=hits,oracle_distinct=len(set(oracle)),sources=len(oracle),assignable=assignable))
+           times.append(dict(name=name,infer=round(tm,3)))
+          print('DEFAULT',np.sum([z['default'] for z in results.values()],axis=0).tolist(),flush=True)
+          rank=sorted([(k,round(f1([z[k] for z in results.values()]),3),np.sum([z[k] for z in results.values()],axis=0).tolist()) for k in next(iter(results.values()))],key=lambda r:-r[1])
+          print('THRESHOLDS',json.dumps(rank),flush=True)
+          # Leave one instrument-arrangement family out (paired balance/quiet variants held together).
+          groups=[[f'known-{i}-balanced',f'known-{i}-quiet-overlap'] for i in range(3)]+[[f'poly-{i}',f'poly-{i+3}'] for i in range(3)]
+          held=[];base=[];choices=[]
+          for group in groups:
+           train=[z for k,z in results.items() if k not in group]
+           keys=[k for k in next(iter(results.values())) if not k.startswith('octave-') and k!='mix_factor_agreement']
+           best=max(keys,key=lambda k:f1([z[k] for z in train]));z=[results[k] for k in group]
+           held.extend([r[best] for r in z]);base.extend([r['default'] for r in z]);choices.append(dict(group=group,best=best,held=round(f1([r[best] for r in z]),3),base=round(f1([r['default'] for r in z]),3)))
+          print('HELDOUT',json.dumps(dict(f1=round(f1(held),3),baseline=round(f1(base),3),counts=np.sum(held,axis=0).tolist(),choices=choices)),flush=True)
+          print('ASSIGN',json.dumps(dict(rows=attrib,total=sum(r['n'] for r in attrib),hits=np.sum([r['hits'] for r in attrib],axis=0).tolist())),flush=True)
+          print('REAL_DECODE',json.dumps(real),flush=True);print('TIMES',json.dumps(times),flush=True)
           
           PY
-          python -u notes.py
+          python -u refine.py
