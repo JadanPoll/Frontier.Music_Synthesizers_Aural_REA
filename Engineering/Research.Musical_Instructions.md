@@ -104,3 +104,35 @@ Recurrence-based alternative: optimize flux phase coherence over .377–.383s ->
 ## F. Shared-level timeline (v0.6.9)
 
 Reuses normalized mixture STFT V and ratio-mask W/H estimates. Per frame, sum one-sided spectral power (double interior bins); group power is sum of mixture power times squared group mask. For each .25s-or-coarser activity bucket, retain maximum frame power relative to maximum mixture-frame power over the entire recording and sum group/mix frame powers for local relative level. Height uses -40..0 dB with same reference across rows; shade uses -30..0 dB local mix ratio. These are STFT proxies, not exact waveform RMS or additive source percentages (correlated components have cross terms). No additional FFT or waveform rendering. Existing activity and grouping remain unchanged. Numerical canary: 10:1 magnitude ratio and tenfold overall level change produced exactly 20dB separation between rows and 20dB height-level change across time, while local relative level remained constant. Viewer syntax checked, Safari visual fit unverified.
+
+
+## G. Drum separation rather than drum onset detection
+
+[Production-engine audit, run 47761503983](https://github.com/JadanPoll/Frontier.Music_Synthesizers_Aural_REA/actions/runs/47761503983), experiment commit b0e00ba9b9bf782ddd8a4a33f2f94fa63655731f, production pinned d07726c1c0722d8ea0afdd4f654f78adce2b0e82. Actual JS discovery and waveform render, original grouping and singleton factors using the same W/H and ratio masks. Twelve FluidR3_GM sampled mixtures (three arrangement families with bass/chords/melody, quiet melody or balanced, aligned or cyclically shifted drums +120/-85/+75 ms, including two drum-free controls excluded from waveform metrics). Five positive arrangements per timing condition; sampled kick/snare/hats. Greedy oracle unions select candidates maximizing true waveform SI-SDR, stopping when no gain. Compare to median HPSS (1024 FFT, hop160, 31 temporal and 17 spectral bins, power-2 mask). This matrix evaluates drum waveform recovery, unlike the previous onset detector and pitch transcription matrices.
+
+| Method | Median SI-SDR improvement dB | Median projected drum/pitched power ratio dB | Median projected drum gain |
+|---|---:|---:|---:|
+| Best existing group | 5.712 | 3.016 | .368 |
+| Best singleton factor | 11.316 | 15.164 | .334 |
+| Greedy group union | 7.320 | .891 | .510 |
+| Greedy factor union | 12.318 | 12.106 | .428 |
+| Greedy factor subset within best group | 10.176 | 13.027 | .334 |
+| HPSS on mix | 6.610 | -4.880 | .597 |
+| HPSS on best group | 9.481 | 10.795 | .292 |
+
+Projection is simultaneous least-squares fit onto known stems; residual is unmodeled, not a source attribution. SI-SDR is scale-invariant; low drum gain is a separate recovery limitation. Oracle selectors use known true drums only for evaluation, not automatic deployment. In shifted case poly-9 the best group [6,9,12,7] improved 4.780dB; keeping only factor 7 improved 11.807dB, and union of 7 and 13 improved 15.752dB. The shifted condition median best group 4.780 vs singleton 11.510 vs union 14.876; aligned condition 6.894 vs 9.066 vs 11.286. Grouping can destroy separation already present in the individual factors; HPSS postprocessing sometimes removes contamination but also drum energy. The test is bounded by one sample bank and small arrangement taxonomy; control cases do not assess automatic false assignments.
+
+Real EastWing_v2.mp3 (full original from Database, ffmpeg mono16k, blob 91c6314eb03ad53ad601807327dbd94efe5d30bc): actual engine produced four groups with membership [0,2,6,15,9,11,13,3,14,12], [4,5,8,10], [7], [1]. First group includes ten of sixteen factors; examples k0 root62.5Hz, low-band power98.4%, periodic .650; k6 root80.3Hz, high-band power16.9%, periodic .937; k3 root163.9Hz periodic .980; k12 root123.5Hz periodic .926; k13 root219.9Hz low-band power .5%, periodic .781. All have recurring flux around .38s; recurrence alone does not resolve them. These are zero-based factor IDs and inferred roots, not true instrument identities. Original decoding differs from browser resampling; group identity is consistent with the reported first-layer contamination but the uploaded waveform was not numerically matched to this rerender. Complete-link distance uses normalized harmonic shape and weak aggregate temporal statistics; penalty for register distance starts beyond 1.5 octaves. Single-ridge drum resonances and pitched notes can appear similar in that representation; a group of ten such factors is a concrete localization target, not proof of which individual factors are piano.
+
+## H. Recurring event template acquisition under coupled accompaniment
+
+Local native TimGM6mb FluidSynth, 12 mixtures = 3 programs (piano0, electric piano4, tubular bells14) x changing vs fixed repeating pitched patterns x drum RMS .035/.09 (pitched RMS .07). Kick, snare, closed hat, 30 hits on .375s grid. All pitched attacks synchronized. Learn 36-frame 1024 FFT/hop160 magnitude templates by four known grid phases using first 14 hits, apply to second half using capped magnitude ratio mask and original mixture phase. Median or lower-quartile across occurrences; oracle uses clean drum magnitude templates. Evaluate held-out interval from hit15 through hit29; HPSS baseline. Runtime 6.43s.
+
+| Method | Changing pitched accompaniment median SI-SDRi dB | Fixed repeating pitched accompaniment |
+|---|---:|---:|
+| HPSS | 6.970 | 5.069 |
+| Median mixture template | 4.392 | .100 |
+| Lower-quartile mixture template | 6.238 | .090 |
+| Clean drum template oracle | 7.840 | 9.168 |
+
+Known hit timing and phase are oracle inputs; this tests acquisition, not automatic rhythmic detection. Lower-quantile selection reduces contamination when accompaniment varies; when both sources repeat, it learns both. Clean template substantially improves results but not universally (loud drums plus changing tubular bells oracle -3.001dB), so template and original-phase mask have limitations even with ground truth. Implication: prioritize preserving and selectively reassigning factors, guided by human labels or independent acoustic evidence; test whether finer attack/decay trajectories predict factor suitability before globally changing grouping. Expose an optional split/refine path if evidence supports it; don't indiscriminately split all instruments or claim every recurring constituent is percussion. No production algorithm changes in this investigation.
