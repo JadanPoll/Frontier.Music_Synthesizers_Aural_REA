@@ -593,10 +593,35 @@ function synthesize(tracks,from,duration){
  return {samples:out,count};
 }
 
+// Full-length, unnormalized export of the same acoustic mask used for audition.
+// Yield between chunks so a queued seek or listening request can run.
+let exportJob=null;
+function exportLayer(m){
+ if(!state)throw Error('Layer analysis is not ready.');
+ if(exportJob)throw Error('Another layer export is in progress.');
+ const source=state,job={request:m.request,id:m.id,offset:0,pcm:new Float32Array(source.x.length)};
+ if(!source.groups.some(g=>g.id===m.id))throw Error('Unknown layer.');
+ exportJob=job;
+ function step(){
+  if(exportJob!==job)return;
+  try{
+   if(state!==source)throw Error('Recording changed during export.');
+   const n=Math.min(SR*8,job.pcm.length-job.offset),from=(job.offset+.000001)/SR;
+   const clip=render(job.id,from,n/SR);
+   if(clip.length<n)throw Error('Incomplete export segment');
+   job.pcm.set(clip.subarray(0,n),job.offset);job.offset+=n;
+   if(job.offset<job.pcm.length){postMessage({kind:'layerExportProgress',request:job.request,pct:Math.floor(job.offset/job.pcm.length*100)});setTimeout(step,0);}
+   else{exportJob=null;postMessage({kind:'layerExport',request:job.request,id:job.id,sampleRate:SR,samples:job.pcm},[job.pcm.buffer]);}
+  }catch(e){exportJob=null;postMessage({kind:'error',operation:'layerExport',request:job.request,message:String(e.message||e)});}
+ }
+ step();
+}
+
 onmessage=e=>{
  const m=e.data;
  try{
-  if(m.kind==='analyze'){state=null;discover(m.samples);}
+  if(m.kind==='analyze'){exportJob=null;state=null;discover(m.samples);}
+  else if(m.kind==='layerExport'){exportLayer(m);}
   else if(m.kind==='preview'){
    const samples=render(m.ids||m.id,m.start,m.duration,m.other),offset=clamp(Math.floor(m.start*SR),0,state.x.length-1);let energy=0,mixEnergy=0,peak=0;
    for(let i=0;i<samples.length;i++){energy+=samples[i]**2;mixEnergy+=(state.x[offset+i]||0)**2;peak=Math.max(peak,Math.abs(samples[i]));}
