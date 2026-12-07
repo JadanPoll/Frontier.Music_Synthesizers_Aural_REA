@@ -102,3 +102,47 @@ Real recordings (first 32 seconds each; Git blobs Ice_Sewer_v3.mp3 68b9296d6d3ff
 The evidence supports exploring *selective* recipe learning only when distinct-pitch observations corroborate it. A low internal consistency error may reflect grouping selection bias or a consistently wrong pitch basis, not an independently isolated instrument. A likely next discriminating experiment is whether cross-pitch consistency predicts the gain of learned spectra over presets on independently held-out source recordings, with separate envelope and spectral adoption decisions. Do not deploy blind learning globally yet.
 
 Timing: first engine run ~13.9s wall for eight serial cases including rendering; audit 4.82s. Factor-only additional audit ~3.6s. Reuse templates for local decisions rather than rerun NMF. Production viewer and engine unchanged.
+
+
+## Experiment E: is consistency predictive of useful recipe learning?
+
+Native local experiment, TimGM6mb (same 12 programs as Experiment A), three calibration pitches at base-5, base, base+5, four clean held-out pitches at base-12,-2,+3,+12. The lowpass and soft-attack conditions are consistently applied to calibration and target; leakage and wrong-pitch conditions corrupt calibration only. 96 instrument/condition profiles; four reconstruction variants (preset, learned spectral recipe only, learned envelope only, both) evaluated on 384 held-out notes, and three leave-one-observed-pitch-out folds per profile. About 16.66s native compute. Use the conditional free-partial model from Experiment B. Compare the spectral adaptation while holding the stock envelope fixed and vice versa; the spectral and temporal errors are as defined in A.
+
+Spearman correlation across the 96 profiles with actual spectral improvement over the preset: pairwise harmonic shape distance -.042; leave-one-observed-pitch-out improvement .684; unexplained harmonic residual .491. For temporal improvement, the analogous held-out observed envelope improvement correlation is .671. Merely looking at agreement among harmonic descriptors does not predict incremental value over the available preset.
+
+| Calibration condition | Observed cross-validation spectral gain | True held-out spectral gain | True envelope gain |
+|---|---:|---:|---:|
+| Clean | .209 | .234 | .276 |
+| Filtered | .131 | .162 | .348 |
+| Soft attack | .199 | .218 | .356 |
+| Unison competitor -6dB | .143 | .173 | .188 |
+| Unison competitor +3dB | .140 | -.045 | -.006 |
+| Fifth competitor -6dB | .182 | .165 | .182 |
+| Varying leakage (pitch offsets +7,-3,+12, RMS ratios -18,-6,0dB) | .140 | .217 | .196 |
+| One calibration note mislabeled +1 semitone | .031 | .210 | .247 |
+
+The violin with a louder unison competitor is a direct counterexample: apparent observed spectral gain .377, true gain -.566; apparent envelope gain .305, true gain -.350. It is possible to predict repeated contaminated observations better while learning the wrong source. Input consistency and source identity are different properties.
+
+Leave-one-instrument-out threshold selection on the observed cross-validation gain, candidates -.02,0,.025,.05,.10,.15,.20,1.0; maximize total held-out gain with double cost for negative gain on training instruments. On 96 unseen instrument-condition profiles, spectral gate adopted 69, mean gain .156 vs .167 always adapting, 8 harmful adoptions (true gain < -.025). Envelope gate adopted 84, mean gain .224 vs .223 always adapting, 8 harmful adoptions. No compelling evidence that this gate improves true performance; not a deployment rule. The comparison uses the same sampled library, not independent source-separation outputs.
+
+## Experiment F: repeat selection, and why quiet complement can mislead
+
+Controlled approximate complementary partition: for each of 12 instruments and 3 calibration pitches, simulate three repeated notes. Observed layer = scaled target + leakage fraction * competing sound; complement = remaining fraction * competing sound. Competing sampled instrument is a fifth above except the same-pitch mask-blindspot and persistent doubling conditions. Use identical clean target at four held-out pitches to evaluate learned conditional spectra and learned amplitude envelopes separately. Five conditions: clean; exposed repetitions with competitor RMS ratios .18,1,2 and fixed .5 leakage; same with target gain 1,.4,1.5; same-pitch competitor RMS ratio 1.3 and mask leakage .15,.55,.98 (complement becomes quiet when competing audio is assigned to target); persistent same-pitch competitor RMS 2, leakage .7. 60 profiles, four acquisition methods, 960 held-out notes across methods; 21.92s native computation. Compare fitting all occurrences (nine samples) with selecting one per pitch via lowest complementary RMS / layer RMS, lowest normalized FFT power-spectrum cosine overlap between observed layer and complement, and oracle lowest actual leakage / target RMS. No normalization or selection using the true target in nonoracle methods.
+
+| Condition | All occurrences spectral error | Complement RMS selection | Spectral overlap selection | Oracle |
+|---|---:|---:|---:|---:|
+| Clean | .192 | .191 | .191 | .191 |
+| Exposed repetition | .261 | .193 | .193 | .193 |
+| Variable target volume | .319 | .194 | .194 | .194 |
+| Mask blind spot | .309 | .475 | .209 | .209 |
+| Persistent doubling | .497 | .497 | .497 | .497 |
+| Overall | .315 | .310 | .257 | .257 |
+
+Temporal errors overall .179, .183, .158, .158 respectively. The quiet-complement rule fails when the separator absorbs interference. Spectral overlap ranking rescued this particular artificial complementary partition, but real masks distribute spectral energy differently; this is not evidence of universal isolation. Persistent unison doubling is a negative control: no occurrence offers independent evidence of the target and all selectors fail equally.
+
+Effective decision explanations:
+- Repeated exposure supports learning when source balance varies independently: select observations in which the contaminating energy is reduced.
+- A quiet complementary signal alone is ambiguous: either interference is absent or it was attributed to the selected layer.
+- If the only observations are a stable combination, learning its timbre may still be useful as a *composite patch*, but assigning an independent physical source is not justified.
+- Feature gain relative to an existing preset is more directly relevant than feature consistency alone; both can be deceived by correlated leakage.
+- Retain separate spectral and envelope decisions. No automatic new patch feature in the production viewer.
